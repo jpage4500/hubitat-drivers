@@ -48,6 +48,11 @@ preferences {
 // mDNS cache forever. Opening the app, hitting Done, a hub reboot, or Refresh Devices re-arms it.
 @Field static final Integer DISCOVERY_WINDOW_MIN = 30
 
+// relocateOffline: how soon an offline child may be pointed at its next candidate address, and how long it
+// waits after trying them all
+@Field static final Long RELOCATE_EVERY_MS = 50 * 1000
+@Field static final Long RELOCATE_GIVE_UP_MS = 30 * 60 * 1000
+
 // ----------------------------------------------------------------------------
 // lifecycle
 // ----------------------------------------------------------------------------
@@ -127,7 +132,69 @@ def pollDevices() {
     def kids = (parent?.getChildDevices()) ?: []
     logDebug("pollDevices: refreshing ${kids.size()} device(s)")
     kids.each { try { it.refresh() } catch (e) { logWarn "pollDevices: ${it} - ${e.message}" } }
+    try { relocateOffline(parent, kids) } catch (e) { logWarn "relocateOffline: ${e.message}" }
 }
+
+// A child that went offline may simply be at a new address: a Cast group moved to another member speaker
+// (Google does this on its own), or a device got a new DHCP lease. Nothing else re-points an existing child -
+// only Done does, and only if someone opens the app - so the device stays silently unreachable.
+//
+// While a child reads offline, each poll (at most every RELOCATE_EVERY_MS per device) points it at the next
+// address to try, and the child's own reconnect tells us whether it worked (a wrong host refuses at once and
+// the child goes offline again; the right one brings it online and ends the search). Addresses, in order:
+//   1. any address the hub's mDNS cache lists for the device that it isn't already using;
+//   2. for a GROUP, the same port on every other Cast device seen in the cache. Groups keep their port when
+//      Google moves them, but the hub's cache often keeps the OLD record, so step 1 alone can't find them.
+// Once every candidate has been tried without success, the device waits RELOCATE_GIVE_UP_MS before the next
+// round, so a group deleted in Google Home doesn't churn forever.
+private void relocateOffline(parent, List kids) {
+    Map tried = (state.relocTried ?: [:]) as Map          // dni -> [addresses tried this outage]
+    Map nextAt = (state.relocNextMs ?: [:]) as Map        // dni -> earliest next attempt
+    List offline = kids.findAll { it.currentValue('connectionStatus') == 'offline' }
+    Set offDnis = offline.collect { it.deviceNetworkId } as Set
+    tried = tried.findAll { offDnis.contains(it.key) }   // back online (or gone): forget its search
+    nextAt = nextAt.findAll { offDnis.contains(it.key) }
+    List due = offline.findAll { now() >= ((nextAt[it.deviceNetworkId] ?: 0L) as Long) }
+    if (due) {
+        scanMdns()                                        // synchronous read of the hub's cache
+        if (((state.lastScanFound ?: 0) as Integer) > 0) {
+            Map disc = state.discovered ?: [:]
+            Long fresh = now() - 60000
+            // hosts that are on the network right now: physical Cast devices (not groups) in this read
+            List hosts = disc.values().findAll { it.lastSeenMs && (it.lastSeenMs as Long) >= fresh && it.deviceType != 'group' && (it.port as Integer) == DEFAULT_PORT }
+                             .collect { it.ip as String }.unique()
+            due.each { child ->
+                String dni = child.deviceNetworkId
+                Map d = disc[dni] as Map
+                String cur = addrOf(child)
+                List seen = (d && d.lastSeenMs && (d.lastSeenMs as Long) >= fresh) ? ((d.addrs ?: ["${d.ip}:${d.port}"]) as List).collect { it.toString() } : []
+                List options = seen.findAll { it != cur }
+                boolean isGroup = child.getDataValue('deviceType') == 'group' || d?.deviceType == 'group'
+                if (isGroup) {
+                    String port = child.getDataValue('port') ?: "${DEFAULT_PORT}"
+                    options += hosts.collect { "${it}:${port}".toString() }.findAll { it != cur && !options.contains(it) }
+                }
+                List done = ((tried[dni] ?: []) as List)
+                String next = options.find { !done.contains(it) }
+                if (!next) {
+                    if (options) logInfo "relocate: ${child.displayName} not found at any of ${options.size()} address(es); trying again in ${(RELOCATE_GIVE_UP_MS / 60000) as Integer} min"
+                    tried.remove(dni)
+                    nextAt[dni] = now() + RELOCATE_GIVE_UP_MS
+                    return
+                }
+                tried[dni] = done + [cur, next]
+                nextAt[dni] = now() + RELOCATE_EVERY_MS
+                int i = next.lastIndexOf(':')
+                logInfo "relocate: ${child.displayName} is offline at ${cur}; trying ${next}${seen.contains(next) ? ' (listed in mDNS)' : ''}"
+                parent.createChild(dni, null, next.substring(0, i), next.substring(i + 1), null, null)
+            }
+        }
+    }
+    state.relocTried = tried
+    state.relocNextMs = nextAt
+}
+
+private String addrOf(child) { return "${child.getDataValue('ip')}:${child.getDataValue('port') ?: DEFAULT_PORT}".toString() }
 
 // ----------------------------------------------------------------------------
 // UI
@@ -259,6 +326,7 @@ def scanMdns() {
         logDebug("scanMdns: ${entries?.size() ?: 0} entries")
         def disc = state.discovered ?: [:]
         int found = 0
+        Map byDni = [:]          // dni -> records from THIS read (one device can show up more than once)
         entries?.each { mac, v ->
             try {
                 String ip = v.ip4Address
@@ -272,14 +340,58 @@ def scanMdns() {
                     // a device-type hint (audio/video/group) and the current receiver-status text (rs).
                     Map txt = parseTxt(v.txtProperties)
                     String deviceType = castDeviceType(txt.ca)
+                    // A Cast GROUP is hosted by one of its member speakers, and Google moves it between members
+                    // at will. The hub's cache can then hold a bare record for the group (SRV + address only: no
+                    // TXT, so deviceId/model are empty) keyed by the NEW host speaker's MAC. Falling back to that
+                    // MAC minted a second DNI for the same group - a duplicate child on Done - and the original
+                    // child was never moved to the new address. The mDNS instance name ends in the 32-hex uuid
+                    // (Google-Cast-Group-<uuid>, Google-Nest-Mini-<uuid>, ...), which is the same id cleanId()
+                    // makes of deviceId, so a bare record lands on the device it belongs to.
+                    boolean complete = !isEmpty(uuid)
+                    if (!complete) uuid = uuidFromInstanceName(name)
                     String dni = "GoogleChromecastPlus-${cleanId((uuid ?: mac ?: ip).toString())}"
-                    disc[dni] = [ip: ip, port: port, name: name, uuid: uuid, mac: mac?.toString(), model: model,
-                                 deviceType: deviceType, statusText: txt.rs, castVersion: txt.ve,
-                                 lastSeenMs: now()]     // drives isStale(); entries are only pruned on request
+                    Map rec = [ip: ip, port: port, name: name, uuid: uuid, mac: mac?.toString(), model: model,
+                               deviceType: deviceType, statusText: txt.rs, castVersion: txt.ve, complete: complete]
+                    byDni[dni] = (byDni[dni] ?: []) + [rec]
                 }
             } catch (ex) {
                 logWarn "scanMdns: skipping ${mac}: ${ex.message}"
             }
+        }
+        byDni.each { String dni, List recs ->
+            Map full = recs.find { it.complete }
+            Map prev = disc[dni] ?: [:]
+            Map d
+            if (full) {
+                d = [ip: full.ip, port: full.port, name: full.name, uuid: full.uuid, mac: full.mac, model: full.model,
+                     deviceType: full.deviceType, statusText: full.statusText, castVersion: full.castVersion]
+            } else if (prev.uuid) {
+                // only a bare record this time: keep the name/model/type we already know - a bare record's name
+                // is the instance name, and passing it on would rename the child device on the next Done
+                d = new HashMap(prev)
+                d.ip = recs[0].ip; d.port = recs[0].port
+            } else {
+                Map r = recs[0]
+                d = [ip: r.ip, port: r.port, name: r.name, uuid: r.uuid, mac: r.mac, model: r.model,
+                     deviceType: r.deviceType, statusText: r.statusText, castVersion: r.castVersion]
+            }
+            // every address this read saw for the device: when they disagree (one of them is a stale record for
+            // a group that moved), relocateOffline() tries the others on a child that has gone offline
+            d.addrs = recs.collect { "${it.ip}:${it.port}".toString() }.unique()
+            d.lastSeenMs = now()                         // drives isStale(); entries are only pruned on request
+            disc[dni] = d
+        }
+        // Entries the old MAC fallback filed for a bare group record (name = the instance name, no uuid) are
+        // duplicates of the real group entry. Drop them, and their checkbox, so Done stops re-creating the
+        // duplicate child (syncChildren deletes it once the entry is gone).
+        List dupes = disc.findAll { dni, d ->
+            String u = isEmpty(d.uuid) ? uuidFromInstanceName(d.name as String) : null
+            String real = "GoogleChromecastPlus-${u}".toString()
+            u && dni != real && disc.containsKey(real)
+        }.keySet().toList()
+        if (dupes) {
+            dupes.each { dni -> disc.remove(dni); app.removeSetting("sel_${cleanId(dni)}") }
+            logInfo "scanMdns: dropped ${dupes.size()} duplicate group entr${dupes.size() == 1 ? 'y' : 'ies'} keyed by a host speaker's MAC: ${dupes.join(', ')}"
         }
         // "not seen in mDNS" only means something if this read actually returned devices. An empty result is
         // routine (listener not registered yet, cache not filled, firmware without the API, a hub that just
@@ -299,7 +411,7 @@ def scanMdns() {
 Map discoverDevices() {
     scanMdns()
     Map candidates = [:]
-    (state.discovered ?: [:]).each { dni, d -> candidates[dni] = [ip: d.ip, port: d.port, name: d.name, uuid: d.uuid, model: d.model, deviceType: d.deviceType, statusText: d.statusText, lastSeenMs: d.lastSeenMs, source: 'mdns'] }
+    (state.discovered ?: [:]).each { dni, d -> candidates[dni] = [ip: d.ip, port: d.port, addrs: d.addrs, name: d.name, uuid: d.uuid, model: d.model, deviceType: d.deviceType, statusText: d.statusText, lastSeenMs: d.lastSeenMs, source: 'mdns'] }
     (state.manual ?: []).each { m ->
         candidates[manualDni(m.ip)] = [ip: m.ip, port: (m.port ?: DEFAULT_PORT), name: (m.name ?: m.ip), uuid: null, source: 'manual']
     }
@@ -323,6 +435,12 @@ private void forgetStale() {
 }
 
 private String cleanId(String s) { return (s ?: '').replaceAll('[^A-Za-z0-9]', '') }
+// Cast mDNS instance names end in the device's 32-hex uuid ("Google-Cast-Group-b8719db1...f82e", sometimes
+// with a "-1" after it); null otherwise
+private String uuidFromInstanceName(String name) {
+    def m = (name ?: '') =~ /(?i)-([0-9a-f]{32})(?:-\d+)?$/      // groups announce as ...-<uuid>-1
+    return m.find() ? m.group(1).toLowerCase() : null
+}
 private String manualDni(String ip) { return "GoogleChromecastPlus-${cleanId(ip)}" }
 
 // The mDNS bean's txtProperties shape isn't documented for Hubitat's NetworkUtils, so handle whatever it is:
@@ -453,7 +571,8 @@ private void syncChildren() {
     List manual = state.manual ?: []
     (state.candidates ?: [:]).each { dni, d ->
         if (isSelected(dni)) {
-            parent.createChild(dni, d.name, d.ip, "${d.port}", d.uuid, d.deviceType); wanted << dni
+            Map a = addressFor(parent, dni, d)
+            parent.createChild(dni, d.name, a.ip, "${a.port}", d.uuid, d.deviceType); wanted << dni
         } else if (d.source == 'manual') {
             // nothing re-discovers a manual entry, so unchecking has to drop the entry itself - otherwise
             // it stays a candidate and (with the checkbox defaulting to checked) comes back on the next Done
@@ -474,6 +593,18 @@ private void syncChildren() {
     parent.getChildDevices().each { child ->
         if (!wanted.contains(child.deviceNetworkId)) parent.deleteChild(child.deviceNetworkId)
     }
+}
+// The address Done gives a child: the scanned one, unless the child is working at another address this read
+// also listed - a stale record for a moved group must not pull a working device back to its old host.
+private Map addressFor(parent, String dni, Map d) {
+    def child = parent.getChildDevices()?.find { it.deviceNetworkId == dni }
+    if (child && child.currentValue('connectionStatus') != 'offline') {
+        String cur = addrOf(child)
+        if (((d.addrs ?: []) as List).collect { it.toString() }.contains(cur)) {
+            return [ip: child.getDataValue('ip'), port: child.getDataValue('port') ?: DEFAULT_PORT]
+        }
+    }
+    return [ip: d.ip, port: d.port]
 }
 private boolean isSelected(String dni) { return settings["sel_${cleanId(dni)}"] != false }  // checked by default
 

@@ -76,6 +76,37 @@ rename in Hubitat sticks. A child created before this data value existed has no 
 seeds it *without* renaming — that's what keeps a label the user had already set from being clobbered on
 upgrade. Same logic in `android-tv-plus`'s parent driver; keep the two in sync.
 
+### Cast groups that move to another speaker (2026-12-07)
+
+A Cast **group** is hosted by one of its member speakers, and Google moves it to another member whenever it
+likes (several times in one evening on the reporting hub). The group usually **keeps its port** and changes
+IP. The child keeps the old `ip` data value, so commands are logged but nothing plays; the old host refuses
+the connection, so the child reads `connectionStatus: offline`.
+
+Two things made it worse, both fixed in the app:
+
+- **Duplicates on Refresh Devices.** After a move the hub's mDNS cache can hold a *bare* record for the group
+  (SRV + address only, no TXT, so `deviceId`/`model` are empty), keyed by the new host speaker's MAC. The
+  `uuid ?: mac ?: ip` DNI fell back to that MAC, so Done created a second child for the group and never
+  touched the real one. `scanMdns()` now takes the uuid from the mDNS instance name
+  (`Google-Cast-Group-<32 hex>`, sometimes with `-1` after it; `uuidFromInstanceName()`), which is the same id
+  `cleanId(deviceId)` gives, merges every record for one DNI (a complete record wins for name/model/type, and
+  a bare one never overwrites a known name, which would rename the child), and drops old MAC-keyed duplicate
+  entries it finds in `state.discovered`.
+- **Nothing re-points a working install.** Only Done updates a child's address. `pollDevices()` now calls
+  `relocateOffline()`: for each child reading `offline`, at most every `RELOCATE_EVERY_MS`, it points the child
+  at the next untried address and lets the child's reconnect say whether it worked (a wrong host refuses at
+  once and the child goes offline again). Candidates are first the addresses mDNS lists for that DNI
+  (`addrs`), then, for a group, **the same port on every Cast device in the current read**: the hub's cache
+  often keeps the group's *old* record after a move, so mDNS alone can't find it. After a full round without
+  success the device waits `RELOCATE_GIVE_UP_MS` (a group deleted in Google Home shouldn't churn forever).
+  Hosts are only devices seen in the current mDNS read, so a probe never hits a SYN-dropping host (the ~130 s
+  blocking connect described below).
+
+`syncChildren()` keeps a child that is online at one of the scanned `addrs` where it is (`addressFor()`), so
+a stale record can't pull a working group back to its old host on Done. `createChild()` (parent) also
+re-initializes when only the port changed.
+
 ## How TTS works (current)
 
 `speak()` / `playText()` → `announce()` → Hubitat `textToSpeech()` (Amazon Polly here; returns an **MP3**,

@@ -36,3 +36,7 @@
 
 11/13
 - Life360+: lighter hub load while members are moving
+
+12/07
+- Chromecast+: a Cast group Google moves to another speaker is followed instead of going silent
+- Chromecast+: Refresh Devices no longer adds a duplicate device for a Cast group
