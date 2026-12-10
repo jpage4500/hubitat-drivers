@@ -43,3 +43,8 @@
 
 12/08
 - Chromecast+: a Cast group bouncing between speakers is no longer given up on for 30 min
+
+12/10
+- Chromecast+: a moved Cast group is found within seconds instead of at the next minute's poll
+- Chromecast+: a command sent while a device is briefly unreachable plays once it's back
+- Chromecast+: a speaker that drops off the network is retried after 30 s instead of 5 min

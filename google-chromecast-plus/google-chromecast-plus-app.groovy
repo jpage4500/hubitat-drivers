@@ -48,7 +48,8 @@ preferences {
 // mDNS cache forever. Opening the app, hitting Done, a hub reboot, or Refresh Devices re-arms it.
 @Field static final Integer DISCOVERY_WINDOW_MIN = 30
 
-// relocateOffline: how soon an offline child may be pointed at its next candidate address, and how long it
+// relocateOffline: how soon an offline child may be pointed at its next candidate address if the last one gave no
+// answer (a wrong address normally refuses at once, which moves the search on straight away), and how long it
 // waits after trying them all (kept under 15 min, so a missed round doesn't leave a group silent for long; a
 // probe only ever hits hosts in the current mDNS read, so retrying is cheap)
 @Field static final Long RELOCATE_EVERY_MS = 50 * 1000
@@ -133,16 +134,28 @@ def pollDevices() {
     def kids = (parent?.getChildDevices()) ?: []
     logDebug("pollDevices: refreshing ${kids.size()} device(s)")
     kids.each { try { it.refresh() } catch (e) { logWarn "pollDevices: ${it} - ${e.message}" } }
-    try { relocateOffline(parent, kids) } catch (e) { logWarn "relocateOffline: ${e.message}" }
+    relocateNow()
+}
+
+// Called through the parent device the moment a child goes offline (and by every poll). Coalesced into one run, so
+// relocateOffline's state is only ever updated from relocateTick.
+def relocateNow() { runInMillis(500, 'relocateTick', [overwrite: true]) }
+
+def relocateTick() {
+    def parent = getParentDevice()
+    if (!parent) return
+    try { relocateOffline(parent, (parent.getChildDevices() ?: []) as List) } catch (e) { logWarn "relocateOffline: ${e.message}" }
 }
 
 // A child that went offline may simply be at a new address: a Cast group moved to another member speaker
 // (Google does this on its own), or a device got a new DHCP lease. Nothing else re-points an existing child -
 // only Done does, and only if someone opens the app - so the device stays silently unreachable.
 //
-// While a child reads offline, each poll (at most every RELOCATE_EVERY_MS per device) points it at the next
-// address to try, and the child's own reconnect tells us whether it worked (a wrong host refuses at once and
-// the child goes offline again; the right one brings it online and ends the search). Addresses, in order:
+// While a child reads offline, it is pointed at the next address to try, and the child's own reconnect tells us
+// whether it worked (a wrong host refuses at once and the child goes offline again; the right one brings it
+// online and ends the search). The search starts the moment the child goes offline (the child calls
+// childWentOffline on the parent, which calls relocateNow), and moves to the next address as soon as the child
+// has answered for the last one, or after RELOCATE_EVERY_MS if it hasn't. Addresses, in order:
 //   1. any address the hub's mDNS cache lists for the device that it isn't already using;
 //   2. for a GROUP, the same port on every other Cast device seen in the cache. Groups keep their port when
 //      Google moves them, but the hub's cache often keeps the OLD record, so step 1 alone can't find them.
@@ -156,11 +169,13 @@ private void relocateOffline(parent, List kids) {
     Map tried = (state.relocTried ?: [:]) as Map          // dni -> [addresses tried this outage]
     Map nextAt = (state.relocNextMs ?: [:]) as Map        // dni -> earliest next attempt
     Map since = (state.relocSince ?: [:]) as Map          // dni -> when this round started (ms)
+    Map triedAt = (state.relocAt ?: [:]) as Map           // dni -> when it was last pointed at a new address (ms)
     List offline = kids.findAll { it.currentValue('connectionStatus') == 'offline' }
     Set offDnis = offline.collect { it.deviceNetworkId } as Set
     tried = tried.findAll { offDnis.contains(it.key) }   // back online (or gone): forget its search
     nextAt = nextAt.findAll { offDnis.contains(it.key) }
     since = since.findAll { offDnis.contains(it.key) }
+    triedAt = triedAt.findAll { offDnis.contains(it.key) }
     offline.each { child ->
         String dni = child.deviceNetworkId
         if (since[dni] && wentOnlineSince(child, since[dni] as Long)) {
@@ -168,9 +183,10 @@ private void relocateOffline(parent, List kids) {
             tried.remove(dni)
             nextAt.remove(dni)
             since.remove(dni)
+            triedAt.remove(dni)
         }
     }
-    List due = offline.findAll { now() >= ((nextAt[it.deviceNetworkId] ?: 0L) as Long) }
+    List due = offline.findAll { now() >= ((nextAt[it.deviceNetworkId] ?: 0L) as Long) || answeredSince(it, triedAt[it.deviceNetworkId] as Long) }
     if (due) {
         scanMdns()                                        // synchronous read of the hub's cache
         if (((state.lastScanFound ?: 0) as Integer) > 0) {
@@ -196,12 +212,14 @@ private void relocateOffline(parent, List kids) {
                     if (options) logInfo "relocate: ${child.displayName} not found at any of ${options.size()} address(es); trying again in ${(RELOCATE_GIVE_UP_MS / 60000) as Integer} min"
                     tried.remove(dni)
                     since.remove(dni)
+                    triedAt.remove(dni)
                     nextAt[dni] = now() + RELOCATE_GIVE_UP_MS
                     return
                 }
                 if (!since[dni]) since[dni] = now()
                 tried[dni] = done + [cur, next]
                 nextAt[dni] = now() + RELOCATE_EVERY_MS
+                triedAt[dni] = now()
                 int i = next.lastIndexOf(':')
                 logInfo "relocate: ${child.displayName} is offline at ${cur}; trying ${next}${seen.contains(next) ? ' (listed in mDNS)' : ''}"
                 parent.createChild(dni, null, next.substring(0, i), next.substring(i + 1), null, null)
@@ -211,6 +229,15 @@ private void relocateOffline(parent, List kids) {
     state.relocTried = tried
     state.relocNextMs = nextAt
     state.relocSince = since
+    state.relocAt = triedAt
+}
+
+// true if the child reported offline again after it was pointed at a new address at triedMs: that address refused,
+// so the next one can be tried now rather than after RELOCATE_EVERY_MS
+private boolean answeredSince(child, Long triedMs) {
+    if (!triedMs) return false
+    def st = child.currentState('connectionStatus')
+    return st?.value == 'offline' && st.date && st.date.time > triedMs
 }
 
 // true if the child's connectionStatus read 'online' at any point after startMs

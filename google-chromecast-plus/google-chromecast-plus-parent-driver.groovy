@@ -175,6 +175,12 @@ private void speakTo(kids, text, volume, voice, String what, Integer total = nul
 // children call this when their status changes
 def childStatusChanged() { runIn(1, "recomputeSummary") }
 
+// a child just went offline: have the app look for it at another address now (a Cast group Google moved to another
+// speaker) rather than at its next poll, up to a minute later
+def childWentOffline(String dni) {
+    try { parent?.relocateNow() } catch (e) { logDebug "childWentOffline: ${e.message}" }
+}
+
 def recomputeSummary() {
     def kids = getChildDevices()
     int playing = 0

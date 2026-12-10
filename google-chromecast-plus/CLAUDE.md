@@ -105,6 +105,20 @@ Two things made it worse, both fixed in the app:
   first version kept that address crossed off and gave up for 30 min (2026-12-08). The wait is now 5 min.
   Hosts are only devices seen in the current mDNS read, so a probe never hits a SYN-dropping host (the ~130 s
   blocking connect described below).
+- **Event-driven since 2026-12-10.** `markOffline()` in the child calls `childWentOffline(dni)` on the parent,
+  which calls the app's `relocateNow()`; that and every poll coalesce into one `relocateTick` (`runInMillis`,
+  overwrite), the only place `relocateOffline` runs. A child is due for its next address as soon as it reports
+  `offline` again after the last attempt (`answeredSince`, against `state.relocAt`), so a wrong host costs ~3 s
+  instead of `RELOCATE_EVERY_MS`, which is now only the fallback for an attempt that got no answer. On the
+  reporting hub a moved group was back in 15–75 s with polling only.
+- **Commands are held through an outage.** `markOffline()` used to drop `pendingActions`; it now keeps the
+  ones a caller sent (`HOLD_TYPES`: announce, media, setVolume, setMute, launch; never an image) that are
+  younger than `HOLD_MS` (60 s, stamped `at` by `enqueue`). `initialize()` keeps them too, since that's how the
+  app re-points a child, and connects even in on-demand mode when something is held. `dropStaleHeld()` drops
+  any that aged past `HOLD_MS` before the device came back. So a doorbell chime sent mid-move plays a few
+  seconds late instead of never.
+- `markOffline()`'s own retry backs off 30/60/120/300 s (`OFFLINE_RETRY_S`, reset when the device answers)
+  instead of a flat 300 s: a speaker that left Wi-Fi for 2 min stayed offline 15 min (2026-12-08).
 
 `syncChildren()` keeps a child that is online at one of the scanned `addrs` where it is (`addressFor()`), so
 a stale record can't pull a working group back to its old host on Done. `createChild()` (parent) also

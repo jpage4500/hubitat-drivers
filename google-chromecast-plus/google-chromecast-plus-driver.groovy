@@ -67,6 +67,12 @@ import java.util.concurrent.atomic.AtomicInteger
 @Field static final Map priorApp = new ConcurrentHashMap() // device.id -> what was playing right before we launched the DMR over it (see capturePriorApp); written by the command thread, read by parse() -> can't live in state
 @Field static final Integer MAX_MISSED_STATUS = 3   // unanswered receiver polls before we treat the socket as a zombie
 @Field static final Long RECV_RECONNECT_MS = 120000L // re-assert the receiver-0 virtual connection this often
+// A command sent while the device can't be reached (a Cast group mid-move to another speaker, a speaker briefly off
+// Wi-Fi) is held this long and runs once the device answers, instead of being dropped (see heldActions)
+@Field static final Long HOLD_MS = 60000L
+@Field static final List HOLD_TYPES = ["announce", "media", "setVolume", "setMute", "launch"]
+// markOffline's reconnect attempts: quick at first (most outages are a Wi-Fi blip or a group move), then every 5 min
+@Field static final List OFFLINE_RETRY_S = [30, 60, 120, 300]
 
 metadata {
     definition(
@@ -193,7 +199,12 @@ def uninstalled() {
 def initialize() {
     setConn("IDLE", "initialize")
     state.retryCount = 0
-    state.pendingActions = []
+    state.offlineRetry = 0
+    // the app re-points an offline device at a new address through here: keep the commands markOffline held so
+    // they run once it answers there (a manual Initialize replays nothing older than HOLD_MS)
+    List held = heldActions()
+    state.pendingActions = held
+    if (held) logInfo "initialize: ${held.size()} held command(s) will run when ${getIp()}:${getPort()} answers"
     state.ttsActive = false                           // clear any TTS flags stuck on from a dropped session
     rxBuf[device.id as String] = ""
     sendEventIfChanged("connectionStatus", "idle")
@@ -204,7 +215,7 @@ def initialize() {
     sendEventIfChanged("status", "stopped")
     String dt = getDataValue("deviceType")            // set by the app from mDNS; publish so rules/dashboards see it
     if (dt) sendEventIfChanged("deviceType", dt)
-    if (isKeepAlive() && !isEmpty(getIp())) runIn(2, "connect")
+    if ((isKeepAlive() || held) && !isEmpty(getIp())) runIn(2, "connect")
 }
 
 def refresh() {
@@ -322,6 +333,7 @@ private void setMute(boolean muted) {
 // action queue + connection pump
 // ============================================================================
 private void enqueue(Map action) {
+    if (action.at == null) action.at = now()           // heldActions() keeps only recent commands
     state.pendingActions = (state.pendingActions ?: []) + [action]
     pump()
 }
@@ -650,13 +662,42 @@ private void markOffline(String why) {
     logDebug("offline: ${getIp()} (${why})")
     setConn("IDLE", "offline: ${why}")
     state.transportId = null; state.sessionId = null; state.mediaSessionId = null
-    state.pendingActions = []                // drop queued work; the next scheduled poll retries
+    List held = heldActions()
+    state.pendingActions = held              // recent commands wait for the device (heldActions); the rest are dropped
+    if (held) logInfo "offline at ${getIp()}:${getPort()}; holding ${held.size()} command(s) for up to ${(HOLD_MS / 1000) as Integer} s"
     unschedule("heartbeatTick")
     sendEventIfChanged("connectionStatus", "offline")
     sendEventIfChanged("playbackStatus", "OFFLINE")
     sendEventIfChanged("status", "stopped")
     parent?.childStatusChanged()
-    runIn(300, "connect")                    // retry slowly (both modes) so recovery is noticed; never a tight loop
+    // retry quickly at first, then every 5 min (both modes) so recovery is noticed; never a tight loop
+    int n = (state.offlineRetry ?: 0) as int
+    state.offlineRetry = n + 1
+    runIn(OFFLINE_RETRY_S[Math.min(n, OFFLINE_RETRY_S.size() - 1)] as Integer, "connect")
+    // let the app look for the device at another address right away, instead of at its next poll
+    try { parent?.childWentOffline(device.deviceNetworkId) } catch (e) { logDebug "childWentOffline: ${e.message}" }
+}
+
+// on reconnect: a command held through an outage that outlasted HOLD_MS is dropped instead of played late
+private void dropStaleHeld() {
+    List acts = (state.pendingActions ?: []) as List
+    Long cutoff = now() - HOLD_MS
+    List keep = acts.findAll { a -> !(a.type in HOLD_TYPES) || a.image || ((a.at ?: now()) as Long) >= cutoff }
+    if (keep.size() != acts.size()) {
+        logInfo "dropped ${acts.size() - keep.size()} command(s) held for more than ${(HOLD_MS / 1000) as Integer} s"
+        state.pendingActions = keep
+    }
+}
+
+// The queued actions worth keeping while the device is unreachable: commands a caller sent (announce, media, volume,
+// mute, launch) that are younger than HOLD_MS - a doorbell chime a minute late is still useful, ten minutes late
+// isn't. Pictures are left out (showImage has its own timers and volume restore, and a picture that turns up long
+// after the event is confusing), and so is internal work such as status polls.
+private List heldActions() {
+    Long cutoff = now() - HOLD_MS
+    return ((state.pendingActions ?: []) as List).findAll { a ->
+        (a.type in HOLD_TYPES) && !a.image && ((a.at ?: 0L) as Long) >= cutoff
+    }
 }
 
 // ============================================================================
@@ -870,7 +911,9 @@ private void handleReceiverStatus(Map p) {
     if (state.conn == "TP_CONNECTING") {
         setConn("READY", "receiver status received")
         state.retryCount = 0
+        state.offlineRetry = 0
         sendEventIfChanged("connectionStatus", "online")
+        dropStaleHeld()
         pump()
         maybeIdleDisconnect()
     } else if (state.conn == "APP_LAUNCHING") {
