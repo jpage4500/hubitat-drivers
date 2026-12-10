@@ -100,6 +100,9 @@ Two things made it worse, both fixed in the app:
   (`addrs`), then, for a group, **the same port on every Cast device in the current read**: the hub's cache
   often keeps the group's *old* record after a move, so mDNS alone can't find it. After a full round without
   success the device waits `RELOCATE_GIVE_UP_MS` (a group deleted in Google Home shouldn't churn forever).
+  A round starts over if the child reached `online` at any point since it began (`wentOnlineSince()` reads
+  `statesSince`): a group Google bounces between two speakers can connect for seconds between polls, and the
+  first version kept that address crossed off and gave up for 30 min (2026-12-08). The wait is now 5 min.
   Hosts are only devices seen in the current mDNS read, so a probe never hits a SYN-dropping host (the ~130 s
   blocking connect described below).
 

@@ -40,3 +40,6 @@
 12/07
 - Chromecast+: a Cast group Google moves to another speaker is followed instead of going silent
 - Chromecast+: Refresh Devices no longer adds a duplicate device for a Cast group
+
+12/08
+- Chromecast+: a Cast group bouncing between speakers is no longer given up on for 30 min
