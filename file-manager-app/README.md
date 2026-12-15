@@ -27,6 +27,8 @@ A file management app for Hubitat that allows for multiple file uploads, folders
 
 The app provides RESTful API endpoints for programmatic access:
 
+The endpoints answer on the local network only: requests through the Hubitat cloud (cloud.hubitat.com) get 403.
+
 ### File Operations
 - `GET /apps/api/APP_ID/files` - List files (with optional folder parameter)
 - `POST /apps/api/APP_ID/upload` - Upload a file
