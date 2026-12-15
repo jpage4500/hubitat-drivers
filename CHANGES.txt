@@ -41,3 +41,9 @@
 - File Manager+: blocked file access through the Hubitat cloud, local network only
 - File Manager+: the dashboard no longer saves the access token in the browser, and the download log no longer shows it
 - File Manager+: a bookmark of /local/file-manager-dashboard.html now asks for the token on each visit; bookmark the link on the app page instead
+- File Manager+: fixed renames and moves deleting a file when the new name had accents or symbols
+- File Manager+: uploads with accents or symbols in the name are no longer dropped
+- File Manager+: fixed folders named alike (a and a_b) mixing up or deleting each other's files
+- File Manager+: fixed top-level files whose names start with folder_ not showing
+- File Manager+: renaming a file inside a folder now keeps it in that folder
+- File Manager+: rename and move now refuse to replace an existing file

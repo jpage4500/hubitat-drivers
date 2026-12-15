@@ -788,8 +788,16 @@
         }
     }
 
+    // The hub stores only A-Z a-z 0-9 . - _ in names: drop accents and turn anything else into '-'.
+    // Folder names also turn '_' into '-', since '_' separates a folder from its files.
+    function toHubChars(name, isFolder) {
+        const plain = name.normalize('NFD').replace(/[̀-ͯ]/g, '');
+        return plain.replace(isFolder ? /[^A-Za-z0-9 .-]/g : /[^A-Za-z0-9 ._-]/g, '-');
+    }
+
     // Convert display name to storage name (global)
     function toStorageName(name, isFolder) {
+        name = toHubChars(name, isFolder);
         if (isFolder) {
             return name.replace(/ /g, '.');
         } else {
@@ -937,7 +945,7 @@
         alert.textContent = `Uploading ${fileArray.length} files...`;
         document.body.appendChild(alert);
 
-        let done = 0, failed = 0;
+        let done = 0, failed = 0, lastError = '';
 
         // Helper to update alert
         function updateAlert() {
@@ -959,7 +967,7 @@
                         method: 'POST',
                         headers: {'Content-Type': 'application/json'},
                         body: JSON.stringify({
-                            filename: file.name,
+                            filename: toHubChars(file.name, false),
                             content: base64Content,
                             folder: currentFolder
                         })
@@ -991,7 +999,7 @@
                 if (failed === 0) {
                     showAlert('All files uploaded successfully!', 'success');
                 } else {
-                    showAlert(`${fileArray.length - failed} uploaded, ${failed} failed.`, 'error');
+                    showAlert(`${fileArray.length - failed} uploaded, ${failed} failed: ${lastError}`, 'error');
                 }
                 listFiles();
                 return;
@@ -1002,9 +1010,10 @@
                     updateAlert();
                     uploadSequentially(index + 1);
                 })
-                .catch(() => {
+                .catch((error) => {
                     done++;
                     failed++;
+                    lastError = error;
                     updateAlert();
                     uploadSequentially(index + 1);
                 });
@@ -1311,7 +1320,7 @@
             headers: {
                 'Content-Type': 'application/json',
             },
-            body: JSON.stringify({folderName: folderName})
+            body: JSON.stringify({folderName: toHubChars(folderName, true)})
         })
             .then(response => response.text())
             .then(text => {
