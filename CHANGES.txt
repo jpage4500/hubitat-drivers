@@ -39,3 +39,5 @@
 
 12/15
 - File Manager+: blocked file access through the Hubitat cloud, local network only
+- File Manager+: the dashboard no longer saves the access token in the browser, and the download log no longer shows it
+- File Manager+: a bookmark of /local/file-manager-dashboard.html now asks for the token on each visit; bookmark the link on the app page instead
