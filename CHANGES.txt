@@ -36,3 +36,6 @@
 
 11/13
 - Life360+: lighter hub load while members are moving
+
+12/15
+- File Manager+: blocked file access through the Hubitat cloud, local network only
