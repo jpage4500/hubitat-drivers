@@ -265,6 +265,8 @@ def uploadFileWithOrganization(String filename, byte[] content, String folder) {
 
 // API endpoint: view dashboard
 def dashboard() {
+    def refused = cloudRefused()
+    if (refused) return refused
     try {
         byte[] bytes = safeDownloadHubFile(DASHBOARD_FILENAME)
         if (!bytes) {
@@ -279,6 +281,8 @@ def dashboard() {
 
 // API endpoint: List files
 def listFiles() {
+    def refused = cloudRefused()
+    if (refused) return refused
     // Accept folder param from either JSON body or query string
     def folder = (request.JSON?.folder) ?: params.folder
     //logDebug("Listing files in folder: ${folder ?: 'all'}"
@@ -325,6 +329,8 @@ def listFiles() {
 
 // API endpoint: List folders
 def listFolders() {
+    def refused = cloudRefused()
+    if (refused) return refused
     def folders = getFolders()
     def response = [
         folders: folders,
@@ -336,6 +342,8 @@ def listFolders() {
 
 // API endpoint: Upload file
 def uploadFile() {
+    def refused = cloudRefused()
+    if (refused) return refused
     def params = request.JSON ?: [:]
     def filename = params.filename
     def content = params.content
@@ -368,6 +376,8 @@ def uploadFile() {
 
 // API endpoint: Delete file
 def deleteFile() {
+    def refused = cloudRefused()
+    if (refused) return refused
     def params = request.JSON ?: [:]
     def filename = params.filename
 
@@ -399,6 +409,8 @@ def deleteFile() {
 
 // API endpoint: Download file
 def downloadFile() {
+    def refused = cloudRefused()
+    if (refused) return refused
     def filename = params.filename
     if (!filename) {
         return renderResponse(400, "Missing filename")
@@ -434,6 +446,8 @@ def downloadFile() {
 
 // API endpoint: Create folder
 def createFolder() {
+    def refused = cloudRefused()
+    if (refused) return refused
     def params = request.JSON ?: [:]
     def folderName = params.folderName
 
@@ -458,6 +472,8 @@ def createFolder() {
 
 // API endpoint: Delete folder
 def deleteFolder() {
+    def refused = cloudRefused()
+    if (refused) return refused
     def params = request.JSON ?: [:]
     def folderName = params.folderName
 
@@ -476,6 +492,8 @@ def deleteFolder() {
 
 // API endpoint: Move file
 def moveFile() {
+    def refused = cloudRefused()
+    if (refused) return refused
     def params = request.JSON ?: [:]
     def filename = params.filename
     def targetFolder = params.targetFolder
@@ -526,6 +544,8 @@ def moveFile() {
 
 // API endpoint: Rename file or folder
 def renameFile() {
+    def refused = cloudRefused()
+    if (refused) return refused
     def params = request.JSON ?: [:]
     def oldName = params.oldName
     def newName = params.newName
@@ -579,6 +599,13 @@ def renameFile() {
         log.error "Error renaming: ${oldName} to ${newName}: ${e.message}"
         return renderResponse(500, "Failed to rename: ${e.message}")
     }
+}
+
+// Hubitat's cloud relay (cloud.hubitat.com) serves every app endpoint with the same access token,
+// whatever the app's own links show. File Manager+ is local only, so relayed requests are refused.
+def cloudRefused() {
+    if (request?.requestSource != "cloud") return null
+    return renderResponse(403, "File Manager+ is available on the local network only")
 }
 
 // return a consistent JSON response:
