@@ -40,6 +40,7 @@
 11/20
 - Life360+: simpler settings page, with advanced options moved to their own page
 - Life360+: fixed garbled symbols in settings, error messages, notifications and logs
+- Life360+: new Place Alerts notify you when someone arrives at or leaves a place
 
 12/15
 - File Manager+: blocked file access through the Hubitat cloud, local network only
@@ -50,3 +51,4 @@
 - Chromecast+: new Play announcements from File Manager setting for speakers that skip short ones
 - Chromecast+: log a warning when a speaker reports an error playing an announcement
 - Life360+: the main page warns when updates have stopped or polling is disabled
+- Life360+: Place Alerts no longer fire when someone just drives past a place
