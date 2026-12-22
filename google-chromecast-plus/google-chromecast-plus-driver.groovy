@@ -65,6 +65,7 @@ import java.util.concurrent.atomic.AtomicInteger
 @Field static final Map lastMedia = new ConcurrentHashMap() // device.id -> last logged now-playing summary (debug-log dedup; @Field so a scheduled-job state write can't clobber it)
 @Field static final Map reqId   = new ConcurrentHashMap() // device.id -> AtomicInteger request-id counter; atomic because parse() and the scheduled poll allocate ids concurrently (a plain state.requestId++ raced -> duplicate ids)
 @Field static final Map priorApp = new ConcurrentHashMap() // device.id -> what was playing right before we launched the DMR over it (see capturePriorApp); written by the command thread, read by parse() -> can't live in state
+@Field static final Map ttsSlot = new ConcurrentHashMap() // device.id -> which of the two File Manager TTS files (0/1) was written last (see localTtsUrl)
 @Field static final Integer MAX_MISSED_STATUS = 3   // unanswered receiver polls before we treat the socket as a zombie
 @Field static final Long RECV_RECONNECT_MS = 120000L // re-assert the receiver-0 virtual connection this often
 
@@ -115,6 +116,7 @@ metadata {
         input name: "keepAlive", type: "bool", title: "Real-time updates", description: "Keeps a persistent connection to the device. Turn OFF to poll on-demand (quieter, higher latency)", defaultValue: true
         input name: "ttsVolume", type: "number", title: "Announcement volume (0-100, blank = leave current)", description: "NOTE: this sets the volumne on every TTS request. For more fine-grained control, leave this blank and call the Play Text with volume argument command instead", required: false, range: "0..100"
         input name: "leadInDelay", type: "decimal", title: "Lead-in delay (seconds, e.g. 0.5; 0 = none)", description: "Prepends a silent pause to TTS announcements to prevent clipping on slow-to-wake devices", defaultValue: 0, range: "0..5"
+        input name: "ttsFromFiles", type: "bool", title: "Play announcements from File Manager", description: "Turn ON if short announcements are silent on this device (seen on the 2025 Google Home Speaker). Copies each announcement to the hub's File Manager and plays it from there, which adds a small delay", defaultValue: false
         input name: "stopAfterTts", type: "bool", title: "Stop after TTS is complete", description: "When an announcement ends, close the cast session so the device returns to its default state", defaultValue: false
         // debug logging is a single toggle in the app (broadcast as state.debug); no per-device switch
     }
@@ -171,6 +173,7 @@ def installed() {
 def updated() {
     logDebug("updated")
     unschedule()
+    if (!settings.ttsFromFiles) deleteTtsFiles()
     // reconnect cleanly if settings/IP changed
     closeSocket()
     initialize()
@@ -179,6 +182,7 @@ def updated() {
 def uninstalled() {
     unschedule()
     closeSocket()
+    deleteTtsFiles()
     String key = device.id as String
     rxBuf.remove(key)
     lastRx.remove(key)
@@ -187,6 +191,7 @@ def uninstalled() {
     lastMedia.remove(key)
     reqId.remove(key)
     priorApp.remove(key)
+    ttsSlot.remove(key)
     pending.remove("${device.id}:getStatus")
 }
 
@@ -293,8 +298,80 @@ private void announce(String text, volume, String mode, String voice = null) {
     String ttsText = withLeadIn(unescapeSsml(text))
     Map tts = voice ? textToSpeech(ttsText, voice) : textToSpeech(ttsText)
     if (!tts?.uri) { logError "announce: textToSpeech returned no uri for '${text}'"; return }
-    enqueue([type: "announce", stage: "app", url: tts.uri, dur: (tts.duration ?: 0),
+    String url = settings.ttsFromFiles ? localTtsUrl(tts.uri as String) : tts.uri
+    enqueue([type: "announce", stage: "app", url: url, dur: (tts.duration ?: 0),
              volume: (volume != null ? volume : ttsVolume), mode: mode, title: "Announcement"])
+}
+
+// "Play announcements from File Manager" (opt-in, per device): copy the TTS clip into File Manager and return its
+// /local/ URL. The hub reportedly answers a plain GET for /tts/ with 206 Partial Content, and the 2025 Google Home
+// Speaker drops short clips (about 1.2s and under) served that way; the same bytes from /local/ (200 OK) play fine.
+// Two files per device, used in turn, so a back-to-back announcement doesn't overwrite the clip the speaker may still
+// be fetching. ?v= makes every URL unique, so a reused file name can't replay a cached clip.
+// Any failure falls back to the original URL - an announcement is never lost to the copy step.
+private String localTtsUrl(String ttsUrl) {
+    int idx = ttsUrl.indexOf("/tts/")
+    if (idx < 0) { logDebug("localTtsUrl: not a hub /tts/ url, playing as is: ${ttsUrl}"); return ttsUrl }
+    try {
+        byte[] bytes = null
+        httpGet([uri: ttsUrl, contentType: "application/octet-stream", timeout: 5]) { resp -> bytes = readResponseBytes(resp.data) }
+        if (!bytes) { logWarn "localTtsUrl: ${ttsUrl} returned no audio - playing it directly"; return ttsUrl }
+        String key = device.id as String
+        Integer slot = (ttsSlot[key] == 0) ? 1 : 0
+        String fileName = ttsFileName(slot)
+        state.ttsFiles = true               // set before the write, so cleanup covers a write that half-succeeded
+        if (!uploadTtsFile(fileName, bytes)) return ttsUrl
+        ttsSlot[key] = slot
+        String url = "${ttsUrl.substring(0, idx)}/local/${fileName}?v=${now()}"
+        logDebug("localTtsUrl: ${bytes.length} bytes -> ${url}")
+        return url
+    } catch (Exception ex) {
+        logWarn "localTtsUrl: couldn't copy ${ttsUrl} to File Manager (${ex.message}) - playing it directly"
+        return ttsUrl
+    }
+}
+
+// binary response body -> byte[]. Normally a stream; a String (if the hub decoded it as text) must go back through
+// ISO-8859-1 or the audio is corrupted. The sandbox blocks InputStream/getClass checks, hence the duck typing.
+private byte[] readResponseBytes(data) {
+    if (data == null) return null
+    if (data instanceof String) return data.getBytes("ISO-8859-1")
+    ByteArrayOutputStream bos = new ByteArrayOutputStream()
+    byte[] buf = new byte[8192]
+    int n = data.read(buf)
+    while (n != -1) {
+        bos.write(buf, 0, n)
+        n = data.read(buf)
+    }
+    return bos.toByteArray()
+}
+
+private String ttsFileName(Integer slot) { return "chromecast-tts-${device.id}-${slot}.mp3" }
+
+// uploadHubFile can throw a transient AccessDeniedException, so retry briefly
+private boolean uploadTtsFile(String fileName, byte[] bytes) {
+    String error = null
+    for (int i = 1; i <= 3; i++) {
+        try {
+            uploadHubFile(fileName, bytes)
+            return true
+        } catch (Exception ex) {
+            error = ex.message
+            if (i < 3) pauseExecution(250)
+        }
+    }
+    logWarn "uploadTtsFile: couldn't write ${fileName} (${error}) - playing the announcement directly"
+    return false
+}
+
+// remove this device's File Manager clips (setting turned off, or device removed)
+private void deleteTtsFiles() {
+    if (!state.ttsFiles) return
+    [0, 1].each { slot ->
+        try { deleteHubFile(ttsFileName(slot)) }
+        catch (Exception ex) { logDebug("deleteTtsFiles: ${ttsFileName(slot)}: ${ex.message}") }
+    }
+    state.remove("ttsFiles")
 }
 
 private void playMedia(String url, String title, String subtitle, volume, String mode) {
@@ -924,7 +1001,10 @@ private void handleMediaStatus(Map p) {
     // IDLE - never on a transient INTERRUPTED (that transient is the old 2s-cutoff / first-word bug).
     if (state.ttsActive && state.ttsPhase == "tts") {
         if (ps == "PLAYING") state.ttsStarted = true
-        else if (state.ttsStarted && ps == "IDLE" && s.idleReason != "INTERRUPTED") finishTts()
+        else if (state.ttsStarted && ps == "IDLE" && s.idleReason != "INTERRUPTED") {
+            if (s.idleReason == "ERROR") warnTtsError()
+            finishTts()
+        }
     }
 
     // Once playback has genuinely stopped, blank the now-playing fields so the device page doesn't keep showing the
@@ -944,6 +1024,16 @@ private void handleMediaStatus(Map p) {
 
     parent?.childStatusChanged()
     maybeIdleDisconnect()
+}
+
+// The speaker reported PLAYING and then gave up with idleReason ERROR: usually nothing was heard. ttsStartCheck can't
+// catch this (playback did "start"), so without this warning it looks like a normal finish.
+private void warnTtsError() {
+    String url = state.ttsUrl ?: ""
+    String hint = ""
+    if (!settings.ttsFromFiles) hint = " - if short announcements are silent, turn on 'Play announcements from File Manager' in this device's preferences"
+    else if (!url.contains("/local/")) hint = " - it was not played from File Manager; see the earlier localTtsUrl/uploadTtsFile message"
+    logWarn "TTS: the speaker reported an error playing the announcement, it may not have been heard (${url})${hint}"
 }
 
 private void handleMediaError(Map p) {

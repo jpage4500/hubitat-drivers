@@ -1,11 +1,11 @@
 {
   "packageName": "Google Chromecast+",
   "author": "Joe Page",
-  "version": "1.0.15",
+  "version": "1.0.16",
   "minimumHEVersion": "2.1.9",
   "dateReleased": "2026-07-05",
   "communityLink": "https://community.hubitat.com/t/release-hd-android-dashboard/41674",
-  "releaseNotes": "- lead-in delay now accepts fractional seconds (e.g. 0.5)",
+  "releaseNotes": "- new 'Play announcements from File Manager' device setting for speakers that skip short announcements (e.g. 2025 Google Home Speaker)\n- log a warning when a speaker reports an error playing an announcement",
   "apps": [
     {
       "id": "8f2ca643-8da9-4001-bea6-e0310ab85f8a",
