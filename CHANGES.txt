@@ -37,6 +37,10 @@
 11/13
 - Life360+: lighter hub load while members are moving
 
+11/20
+- Life360+: simpler settings page, with advanced options moved to their own page
+- Life360+: fixed garbled symbols in settings, error messages, notifications and logs
+
 12/15
 - File Manager+: blocked file access through the Hubitat cloud, local network only
 - File Manager+: the dashboard no longer saves the access token in the browser, and the download log no longer shows it
@@ -45,3 +49,4 @@
 12/22
 - Chromecast+: new Play announcements from File Manager setting for speakers that skip short ones
 - Chromecast+: log a warning when a speaker reports an error playing an announcement
+- Life360+: the main page warns when updates have stopped or polling is disabled
