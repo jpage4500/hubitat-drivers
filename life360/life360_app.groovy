@@ -28,6 +28,8 @@ import java.util.concurrent.ConcurrentHashMap
 @Field static final String LIFE360_BASE_URL_V6             = "https://api-cloudfront.life360.com/v6"
 @Field static final double PLACE_MIN_ACCURACY_M            = 100d  // Place Alerts: a fix less accurate than max(place radius, this) can't decide in or out
 @Field static final double PLACE_EXIT_BUFFER_M             = 50d   // Place Alerts: leaving needs radius + max(this, 25% of radius), so edge jitter doesn't flip in and out
+@Field static final long   PLACE_FLUSH_LATE_MS             = 15000L // Place Alerts: the slow tick sends a held alert its own job has missed by this much
+@Field static final int    PLACE_POLL_SLACK_SECS           = 30    // Place Alerts: an alert is held at least one poll interval plus this, so the next reply can cancel it
 @Field static final int    PLACE_ALERT_LOG_SIZE            = 5     // Place Alerts: recent alerts kept for the status section
 @Field static final double EARTH_RADIUS_M                  = 6372800d  // mean Earth radius, same value as the driver's haversine
 @Field static final String PLACE_ARRIVE_MSG                = "%name% arrived at %place%"
@@ -37,7 +39,7 @@ import java.util.concurrent.ConcurrentHashMap
 // and reboot (clearSessionCache); IDENTITY keys, including etags, outlive both. Removing a member drops
 // both (cleanupMemberState). Single source of truth so the two cleanup paths can't drift.
 @Field static final List<String> MEMBER_STATE_PREFIXES_SESSION  = ["transientCount-", "transientUntilMs-"]
-@Field static final List<String> MEMBER_STATE_PREFIXES_IDENTITY = ["etag-", "inTransit-", "placesIn-"]
+@Field static final List<String> MEMBER_STATE_PREFIXES_IDENTITY = ["etag-", "inTransit-", "placesIn-", "placePending-"]
 
 // 5xx statuses that are a permanent server-side "no" rather than a blip worth retrying. Every
 // other 5xx — Life360 origin 500/502/503/504 and the Cloudflare edge codes 520-530 — heals on
@@ -173,6 +175,9 @@ def mainPage() {
 def placeAlertsPage() {
     consumeButtonResults()
     dynamicPage(name: "placeAlertsPage", title: "Place Alerts") {
+        section() {
+            applyNote()
+        }
         section(header("Place Alerts") + scrollToTopOnOpen("placeAlertsPage")) {
             paragraph "<small style='color:#666'>Get a notification when a member arrives at or leaves a Life360 Place. Create places and set their size in the Life360 app.</small>"
             input(name: "placeAlertsEnabled", type: "bool", defaultValue: false, submitOnChange: true, title: "Enable Place Alerts")
@@ -198,8 +203,10 @@ def placeAlertsPage() {
             }
 
             section(header("False Alerts")) {
+                input(name: "placeAlertShortStop", type: "enum", title: "Ignore Short Stops", defaultValue: "2", width: 6, options: ["0": "Off", "1": "1 minute", "2": "2 minutes", "5": "5 minutes", "10": "10 minutes"])
+                paragraph "<small style='color:#666'>If a member leaves a place within this time of arriving, no alerts are sent. This stops driving past a place from sending false alerts. Arrive alerts wait this long before they're sent.</small>"
                 input(name: "placeAlertShortTrip", type: "enum", title: "Ignore Short Trips", defaultValue: "2", width: 6, options: ["0": "Off", "1": "1 minute", "2": "2 minutes", "5": "5 minutes", "10": "10 minutes"])
-                paragraph "<small style='color:#666'>If a member leaves a place and comes back within this time, no alerts are sent. This stops GPS drift at the edge of a place from sending false alerts. Leave alerts wait this long before they're sent.</small>"
+                paragraph "<small style='color:#666'>If a member leaves a place and comes back within this time, no alerts are sent. This stops GPS drift at the edge of a place from sending false alerts. Leave alerts wait this long before they're sent.<br>Both waits last at least until the next location check, so they can be longer with a slow refresh rate.</small>"
             }
 
             section(header("Status")) {
@@ -361,8 +368,9 @@ private static String scrollToTopOnOpen(String pageName) {
 }
 
 /**
- * Only the main page's Done runs updated(), which adds or removes member devices and pushes new units to
- * phones that haven't moved. Done on the other pages just goes back to the main page.
+ * Only the main page's Done runs updated(), which adds or removes member devices, pushes new units to
+ * phones that haven't moved, and forgets old positions once Place Alerts is off. Done on the other pages
+ * just goes back to the main page.
  */
 private void applyNote() {
     paragraph "<small style='color:#666'>To apply changes made here, go back to the main page and press <b>Done</b> there too.</small>"
@@ -1332,7 +1340,7 @@ def initialize(evt) {
 
 private void removeObsoleteStateKeys() {
     ["placesJson", "cachedHome", "scheduledBaseSecs", "pollIntervalSecs",
-     "dynamicPollingActive", "memberInTransit", "lastCirclesFetchMs", "lastCirclesPollMs", "memberCount"].each { state.remove(it) }
+     "dynamicPollingActive", "memberInTransit", "lastCirclesFetchMs", "lastCirclesPollMs", "memberCount", "placeLeavePending"].each { state.remove(it) }
     removeStateKeysWithPrefix(["inflight-", "fastChain-"])  // in-flight and per-member fast-chain markers from earlier versions
     List<String> obsoleteAttributes = ["isMoving"]   // device attributes removed in later versions
     getChildDevices()?.each { dev ->
@@ -1371,7 +1379,7 @@ def scheduleSlowTimer() {
     // it. Only re-arms the timer; it does NOT re-send device alerts, so a reboot/refresh while
     // expired stays silent. The one-shot alert is fired by the auth-failure rising edge instead.
     if (state.tokenLikelyExpired) scheduleTokenExpiryReminder()
-    schedulePlaceLeaveFlush()   // re-arm a pending Place Alerts leave, also killed by unschedule()
+    schedulePlaceFlush()   // re-arm held Place Alerts, also killed by unschedule()
 
     int baseSecs = state.tokenLikelyExpired ? TOKEN_EXPIRED_POLL_SECS : pollFreqSecs()
 
@@ -1545,6 +1553,9 @@ private slowTick() {
         if (settings.placeAlertsEnabled) refreshPlacesInBackground()   // places added in Life360 show up for Place Alerts
     }
 
+    // held Place Alerts are sent by flushPlaceAlerts; this catches any whose job was replaced by another member's reply
+    sendHeldPlaceAlerts(now - PLACE_FLUSH_LATE_MS)
+
     // when the token is flagged expired, probe /users/me instead of fetching locations —
     // auto-recovers if the service healed (Cloudflare blip, transient outage, etc.)
     if (state.tokenLikelyExpired) {
@@ -1698,10 +1709,6 @@ private void cleanupMemberState(String memberId) {
     rtSet("lastFetch-${memberId}", null)
     rtSet("forceUpdate-${memberId}", null)
     rtSet("inTransit-${memberId}", null)
-    Map pending = state.placeLeavePending as Map   // Place Alerts leaves waiting out the short-trip time
-    if (pending?.keySet()?.any { it.toString().startsWith("${memberId}|") }) {
-        state.placeLeavePending = pending.findAll { k, v -> !k.toString().startsWith("${memberId}|") }
-    }
 }
 
 /**
@@ -1791,8 +1798,8 @@ private Map buildPollContext() {
  *   least PLACE_EXIT_BUFFER_M), so GPS jitter at the edge doesn't flip in and out. A fix less accurate
  *   than the place's radius (or PLACE_MIN_ACCURACY_M) can't decide, so the previous answer stands.
  * - A place missing from state.places keeps its last answer (see below), so it never alerts.
- * - A leave waits placeAlertShortTrip minutes in state.placeLeavePending; coming back in that time
- *   cancels both the leave and the arrive alert.
+ * - An arrive waits placeAlertShortStop minutes and a leave placeAlertShortTrip minutes in state
+ *   "placePending-<memberId>"; the opposite move in that time cancels both alerts.
  */
 private void checkPlaceAlerts(String memberId, memberObj) {
     if (!settings.placeAlertsEnabled || isEmpty(state.places)) return
@@ -1836,66 +1843,101 @@ private void checkPlaceAlerts(String memberId, memberObj) {
 }
 
 private void placeArrived(String memberId, String placeId, long atMs) {
-    Map pending = (state.placeLeavePending ?: [:]) as Map
-    String pendingKey = "${memberId}|${placeId}".toString()
-    if (pending.containsKey(pendingKey)) {
-        pending.remove(pendingKey)
-        savePlaceLeavePending(pending)
-        if (logEnable) log.debug("Place Alerts: ${memberDisplayName(memberId)} came back to ${placeLogName(placeId)} within the short-trip time; no alerts")
-        return
-    }
-    if (placeAlertWhen() != "leave") sendPlaceAlert(memberId, placeId, true, atMs)
+    changePlace(memberId, placeId, true, atMs, settings.placeAlertShortStop)
 }
 
 private void placeLeft(String memberId, String placeId, long atMs) {
-    int waitMin = (settings.placeAlertShortTrip ?: "2").toInteger()
-    if (waitMin <= 0) {
-        if (placeAlertWhen() != "arrive") sendPlaceAlert(memberId, placeId, false, atMs)
-        return
-    }
-    // held even when leave alerts are off, so a quick return also skips the arrive alert
-    Map pending = (state.placeLeavePending ?: [:]) as Map
-    pending["${memberId}|${placeId}".toString()] = [due: atMs + waitMin * 60000L, at: atMs]
-    savePlaceLeavePending(pending)
+    changePlace(memberId, placeId, false, atMs, settings.placeAlertShortTrip)
 }
 
 /**
- * Scheduled by schedulePlaceLeaveFlush(): sends the leave alerts whose short-trip wait is over.
+ * Holds an arrive or leave alert for its Ignore Short Stops / Ignore Short Trips time. If the opposite alert for
+ * this place is still being held, the member only drove past or stepped out, so neither is sent. An alert is
+ * held even when its kind is turned off, so that a drive past also skips the leave alert, and a quick
+ * return the arrive alert.
  */
-def flushPlaceLeaves() {
-    Map pending = (state.placeLeavePending ?: [:]) as Map
-    long nowMs = now()
-    Map due = pending.findAll { k, v -> (v.due as long) <= nowMs + 1000L }
-    if (due) {
+private void changePlace(String memberId, String placeId, boolean arrived, long atMs, waitSetting) {
+    Map pending = placePending(memberId)
+    Map held = pending[placeId] as Map
+    if (held && (held.arrived == true) == arrived) return   // same move seen twice (a lost state write): already held
+    if (held) {
+        pending.remove(placeId)
+        savePlacePending(memberId, pending)
+        if (logEnable) log.debug("Place Alerts: ${memberDisplayName(memberId)} ${arrived ? 'came back to' : 'only passed through'} ${placeLogName(placeId)}; no alerts")
+        return
+    }
+    long waitMs = placeWaitMs(memberId, waitSetting)
+    if (waitMs <= 0L) {
+        if (placeAlertWanted(memberId, placeId, arrived)) sendPlaceAlert(memberId, placeId, arrived, atMs)
+        return
+    }
+    pending[placeId] = [arrived: arrived, due: atMs + waitMs, at: atMs]
+    savePlacePending(memberId, pending)
+    schedulePlaceFlush()
+}
+
+/**
+ * How long to hold an alert: the setting, but always past this member's next poll. A shorter wait would end
+ * before the app could see that the member had already left or come back.
+ */
+private long placeWaitMs(String memberId, waitSetting) {
+    long waitSecs = (waitSetting ?: "2").toInteger() * 60L
+    if (waitSecs <= 0L) return 0L
+    int pollSecs = (isMemberInTransit(memberId) && fastPollEligible()) ? dynamicPollFreqSecs() : pollFreqSecs()
+    if (pollSecs > 0) waitSecs = Math.max(waitSecs, (long) (pollSecs + PLACE_POLL_SLACK_SECS))
+    return waitSecs * 1000L
+}
+
+/** Whether the settings ask for this alert. The one place that decides it, for a new alert and a held one. */
+private boolean placeAlertWanted(String memberId, String placeId, boolean arrived) {
+    return settings.placeAlertsEnabled && (settings.placeAlertMembers ?: []).contains(memberId) &&
+        (settings.placeAlertPlaces ?: []).contains(placeId) && placeAlertWhen() != (arrived ? "leave" : "arrive")
+}
+
+// Held alerts are kept per member: replies for two members can be handled at the same moment, and with one
+// shared map the later save would drop the other member's alert.
+private Map placePending(String memberId) {
+    String key = "placePending-${memberId}"
+    return [:] + ((state[key] ?: [:]) as Map)
+}
+
+private void savePlacePending(String memberId, Map pending) {
+    String key = "placePending-${memberId}"
+    if (pending) state[key] = pending else state.remove(key)
+}
+
+/**
+ * Scheduled by schedulePlaceFlush(): sends the held alerts whose wait is over.
+ */
+def flushPlaceAlerts() {
+    sendHeldPlaceAlerts(now() + 1000L)
+    schedulePlaceFlush()
+}
+
+/** Sends the held alerts due by dueBy, with the time the member actually arrived or left. */
+private void sendHeldPlaceAlerts(long dueBy) {
+    settings.users?.each { id ->
+        String memberId = id.toString()
+        Map pending = placePending(memberId)
+        Map due = pending.findAll { k, v -> (v.due as long) <= dueBy }
+        if (!due) return
+        savePlacePending(memberId, pending.findAll { k, v -> !due.containsKey(k) })
         due.each { k, v ->
-            pending.remove(k)
-            List parts = k.toString().tokenize("|")
-            if (settings.placeAlertsEnabled && parts.size() == 2 && placeAlertWhen() != "arrive") {
-                sendPlaceAlert(parts[0], parts[1], false, v.at as long)
-            }
+            boolean arrived = (v.arrived == true)
+            if (placeAlertWanted(memberId, k.toString(), arrived)) sendPlaceAlert(memberId, k.toString(), arrived, v.at as long)
         }
     }
-    savePlaceLeavePending(pending)
-}
-
-private void savePlaceLeavePending(Map pending) {
-    if (pending) state.placeLeavePending = pending else state.remove("placeLeavePending")
-    schedulePlaceLeaveFlush()
 }
 
 /**
- * Arms flushPlaceLeaves for the earliest pending leave. Also called by scheduleSlowTimer(), whose
+ * Arms flushPlaceAlerts for the earliest held alert. Also called by scheduleSlowTimer(), whose
  * unschedule() cancels every job.
  */
-private void schedulePlaceLeaveFlush() {
-    Map pending = state.placeLeavePending as Map
-    if (!pending) {
-        unschedule("flushPlaceLeaves")
-        return
-    }
-    long next = pending.values().collect { it.due as long }.min()
-    long secs = Math.max(1L, (long) Math.ceil((next - now()) / 1000d))
-    runIn(secs, "flushPlaceLeaves")
+private void schedulePlaceFlush() {
+    List dueTimes = (settings.users ?: []).collectMany { placePending(it.toString()).values().collect { v -> v.due as long } }
+    if (!dueTimes) return
+    long secs = Math.max(1L, (long) Math.ceil((dueTimes.min() - now()) / 1000d))
+    runIn(secs, "flushPlaceAlerts")
 }
 
 private void sendPlaceAlert(String memberId, String placeId, boolean arrived, long atMs) {
@@ -1993,9 +2035,8 @@ private String memberFirstName(String memberId) {
  * of comparing against old positions.
  */
 private void clearPlaceAlertState() {
-    removeStateKeysWithPrefix(["placesIn-"])
-    state.remove("placeLeavePending")
-    unschedule("flushPlaceLeaves")
+    removeStateKeysWithPrefix(["placesIn-", "placePending-"])
+    unschedule("flushPlaceAlerts")
 }
 
 /**
@@ -2080,6 +2121,7 @@ def handlePlacesResponse(response, data) {
     }
     if (!places || places == state.places) return
     state.places = places
+    forceNextDeviceUpdate()   // record who is already at a new place before it can be watched; HOME may also have changed
     if (logEnable) log.debug("handlePlacesResponse: places list updated (${places.size()} places)")
 }
 

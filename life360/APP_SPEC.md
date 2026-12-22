@@ -445,7 +445,7 @@ Four pages:
 - **Advanced Settings:** Units, Map Provider (Google Maps API key), Logging, and Troubleshooting (Force Update,
   Log Raw API Diagnostics, Collect Timing Stats).
 
-Only the main page's Done runs `updated()`, so Setup and Advanced Settings carry a note to press Done there too.
+Only the main page's Done runs `updated()`, so the other pages carry a note to press Done there too.
 
 Settings keep the same names whichever page shows them, so moving one between pages needs no migration. A
 button result that must survive the single page re-render uses a `*StatusPending` flag that
@@ -672,17 +672,27 @@ It measures the distance from the fix to each place's lat/lng and compares it wi
 Life360's own place name (`location.name`, which the driver puts in `address1`) isn't used: it names one place
 at a time, the driver overwrites it with "Home", and it can't be given an exit buffer.
 
-**Ignore Short Trips** (`placeAlertShortTrip`, default 2 min): a leave goes into `placeLeavePending` and
-`flushPlaceLeaves` sends it once the wait is over, with the time the member actually left. Coming back first
-drops the entry and sends neither alert. A leave is held even when only arrive alerts are on, so a quick
-return also skips the arrive alert. `scheduleSlowTimer()`'s `unschedule()` cancels the flush job, so it
-re-arms it.
+**Every alert is held first**, in `placePending-<memberId>`, and `flushPlaceAlerts` sends it once the wait is
+over with the time the member actually arrived or left:
+
+- **Ignore Short Stops** (`placeAlertShortStop`, default 2 min) holds an arrive. Leaving first drops it and
+  sends neither alert, so driving past a place is silent.
+- **Ignore Short Trips** (`placeAlertShortTrip`, default 2 min) holds a leave. Coming back first drops it and
+  sends neither alert.
+- An alert is held even when its kind is off in Alert When, so the opposite one is skipped too.
+- **The wait always outlasts the member's next poll** (`placeWaitMs`: at least the poll interval + 30 s).
+  Otherwise, with 5-minute polls a 2-minute wait would end before the app could see the member had moved on.
+- Held alerts are stored per member because replies for two members can be handled at the same moment, and a
+  shared map would lose one of them. `placeAlertWanted()` checks the settings again when an alert is sent.
+- `scheduleSlowTimer()`'s `unschedule()` cancels the flush job, so it re-arms it. The slow tick also sends any
+  held alert more than 15 s late, in case one member's reply replaced the job armed by another's.
 
 **Places come from the v6 API here.** v3 `/circles/{id}/places` (Setup's Fetch Places) leaves out places
 added recently in the Life360 app; v6 returns them all with the same ids. Setup keeps v3 so nothing changes
 for installs without Place Alerts. Place Alerts' **Refresh Places** button (`refreshPlacesFromV6`) and, while
 Place Alerts is on, each roster refresh (§4.2, `refreshPlacesInBackground`, async) read v6 and store the
-places in the v3 shape (`parseV6Places`). An error or an empty list keeps the current one.
+places in the v3 shape (`parseV6Places`). A changed list forces the next device update, so anyone already at a
+new place is recorded before it can be watched. An error or an empty list keeps the current one.
 
 **Messages:** `%name%` (first name), `%place%`, `%time%` (hub time zone) in `placeArriveMsg` /
 `placeLeaveMsg`, sent with `deviceNotification` to `placeAlertDevices`, which is separate from the token-expiry
