@@ -167,6 +167,22 @@ hub-served Speak clips on the Hub was never pinned down; the isolation tests to 
 Hub: (a) Play Track the hub's own `http://<hubIP>/tts/<hash>.mp3` URL — clean vs clipped separates file/serving
 from the Speak path; (b) Speak with the announcement volume blank — tests the pre-load `SET_VOLUME`.
 
+### Short announcements silent on the 2025 Google Home Speaker — OPT-IN FIX, needs on-hub confirmation
+Reported 2026-12 (community thread post 143, tested with the built-in integration and by casting from a PC): clips
+of ~1.2 s and under report PLAYING, then IDLE with `idleReason: ERROR`, and nothing is heard; 1.96 s and up play.
+The byte-identical file plays from `/local/`. The reporter's cause: the hub answers a plain GET for `/tts/` with
+`206 Partial Content`. The serving path is well established as the problem; the 206 as the exact trigger is not
+proven. Older speakers are unaffected. It *might* also explain the Nest Hub clipping above — untested.
+
+- **`ttsFromFiles`** ("Play announcements from File Manager", per device, default **off**): `localTtsUrl()` downloads
+  the clip, writes it with `uploadHubFile`, and plays `/local/chromecast-tts-<deviceId>-<0|1>.mp3?v=<ms>`. Two files
+  in turn so back-to-back announcements don't overwrite a clip still being fetched; `?v=` defeats caching of the
+  reused name. Every failure falls back to the `/tts/` URL. Files are deleted when the setting is turned off or the
+  device is removed. Off by default because it changes the serving path and adds a download + write per announcement.
+- **`warnTtsError()`** logs a warning naming the setting on PLAYING → IDLE/`ERROR`. That used to look like a normal
+  finish, and `ttsStartCheck` can't see it because playback "started".
+- Unverified on a hub: that a driver can `httpGet` its own `/tts/` URL, and that `/local/` accepts a query string.
+
 ### playTextAndResume / -Restore didn't restore anything — FIXED (needs on-hub confirmation)
 Reported 2026-08-08: Spotify was playing on a Nest device, `playTextAndResume` spoke, Spotify never came back.
 Logs showed the announcement finish, then a `LOAD` of `spotify:track:2noGBukdFPCt7m5ZXnDKor` → **LOAD_FAILED**,
