@@ -90,6 +90,7 @@ mappings {
 @Field static String FOLDER_PREFIX = "folder_"
 @Field static String FOLDER_NAME_SUFFIX = "_folder.marker"
 @Field static String DASHBOARD_FILENAME = "file-manager-dashboard.html"
+@Field static String LOCAL_ONLY_MESSAGE = "File Manager+ is available on the local network only"
 
 def installed() {
     logDebug("File Manager App installed")
@@ -265,6 +266,7 @@ def uploadFileWithOrganization(String filename, byte[] content, String folder) {
 
 // API endpoint: view dashboard
 def dashboard() {
+    if (!isLocalRequest()) return renderResponse(403, LOCAL_ONLY_MESSAGE)
     try {
         byte[] bytes = safeDownloadHubFile(DASHBOARD_FILENAME)
         if (!bytes) {
@@ -279,6 +281,7 @@ def dashboard() {
 
 // API endpoint: List files
 def listFiles() {
+    if (!isLocalRequest()) return renderResponse(403, LOCAL_ONLY_MESSAGE)
     // Accept folder param from either JSON body or query string
     def folder = (request.JSON?.folder) ?: params.folder
     //logDebug("Listing files in folder: ${folder ?: 'all'}"
@@ -325,6 +328,7 @@ def listFiles() {
 
 // API endpoint: List folders
 def listFolders() {
+    if (!isLocalRequest()) return renderResponse(403, LOCAL_ONLY_MESSAGE)
     def folders = getFolders()
     def response = [
         folders: folders,
@@ -336,6 +340,7 @@ def listFolders() {
 
 // API endpoint: Upload file
 def uploadFile() {
+    if (!isLocalRequest()) return renderResponse(403, LOCAL_ONLY_MESSAGE)
     def params = request.JSON ?: [:]
     def filename = params.filename
     def content = params.content
@@ -368,6 +373,7 @@ def uploadFile() {
 
 // API endpoint: Delete file
 def deleteFile() {
+    if (!isLocalRequest()) return renderResponse(403, LOCAL_ONLY_MESSAGE)
     def params = request.JSON ?: [:]
     def filename = params.filename
 
@@ -399,6 +405,7 @@ def deleteFile() {
 
 // API endpoint: Download file
 def downloadFile() {
+    if (!isLocalRequest()) return renderResponse(403, LOCAL_ONLY_MESSAGE)
     def filename = params.filename
     if (!filename) {
         return renderResponse(400, "Missing filename")
@@ -434,6 +441,7 @@ def downloadFile() {
 
 // API endpoint: Create folder
 def createFolder() {
+    if (!isLocalRequest()) return renderResponse(403, LOCAL_ONLY_MESSAGE)
     def params = request.JSON ?: [:]
     def folderName = params.folderName
 
@@ -458,6 +466,7 @@ def createFolder() {
 
 // API endpoint: Delete folder
 def deleteFolder() {
+    if (!isLocalRequest()) return renderResponse(403, LOCAL_ONLY_MESSAGE)
     def params = request.JSON ?: [:]
     def folderName = params.folderName
 
@@ -476,6 +485,7 @@ def deleteFolder() {
 
 // API endpoint: Move file
 def moveFile() {
+    if (!isLocalRequest()) return renderResponse(403, LOCAL_ONLY_MESSAGE)
     def params = request.JSON ?: [:]
     def filename = params.filename
     def targetFolder = params.targetFolder
@@ -526,6 +536,7 @@ def moveFile() {
 
 // API endpoint: Rename file or folder
 def renameFile() {
+    if (!isLocalRequest()) return renderResponse(403, LOCAL_ONLY_MESSAGE)
     def params = request.JSON ?: [:]
     def oldName = params.oldName
     def newName = params.newName
@@ -581,6 +592,13 @@ def renameFile() {
     }
 }
 
+// Hubitat's cloud relay (cloud.hubitat.com) serves every app endpoint with the same access token,
+// whatever the app's own links show. File Manager+ is local only, so relayed requests are refused.
+// Only an explicit "local" passes: a missing or unknown requestSource is refused too.
+boolean isLocalRequest() {
+    return request?.requestSource == "local"
+}
+
 // return a consistent JSON response:
 // [success: true/false, message: "text"]
 def renderResponse(status, message) {
@@ -591,7 +609,7 @@ def renderResponse(status, message) {
 // Method to get public URLs for files
 def getPublicUrl(String filename) {
     def safeName = safeName(filename)
-    return "${fullApiServerUrl("download/${safeName}")}" + "?access_token=${state.accessToken}"
+    return "${getFullLocalApiServerUrl()}/download/${safeName}?access_token=${state.accessToken}"
 }
 
 // Safe filename utility
