@@ -160,6 +160,7 @@ def setupPage() {
         section() {
             instructionsLink()
             showMessage(state.message)
+            applyNote()
         }
         setupSections("setupPage")
     }
@@ -172,6 +173,9 @@ def setupPage() {
 def advancedPage() {
     consumeButtonResults()
     dynamicPage(name: "advancedPage", title: "Advanced Settings") {
+        section() {
+            applyNote()
+        }
         section(header("Units") + scrollToTopOnOpen("advancedPage")) {
             input(name: "logUnits", type: "enum", defaultValue: "life360", title: "Units (all members)",
                 description: "Units for speed and distance in logs and device attributes. Overrides each member device's own setting when set to anything other than 'Follow Life360 app'.",
@@ -266,6 +270,7 @@ private void setupSections(String pageName) {
             Long lastSuccessMs = state.lastSuccessMs as Long
             if (lastSuccessMs) {
                 paragraph "<small style='color:#080'>&#10003; Last successful fetch: ${ageText(lastSuccessMs)}</small>"
+                if (!isAppInstalled()) paragraph "<b>Press Done to finish installing.</b> Member devices are created and polling starts after that."
             }
         }
     }
@@ -299,6 +304,14 @@ private static String scrollToTopOnOpen(String pageName) {
         "go(true);})();</script>"
 }
 
+/**
+ * Only the main page's Done runs updated(), which adds or removes member devices and pushes new units to
+ * phones that haven't moved. Done on the other pages just goes back to the main page.
+ */
+private void applyNote() {
+    paragraph "<small style='color:#666'>To apply changes made here, go back to the main page and press <b>Done</b> there too.</small>"
+}
+
 private void instructionsLink() {
     href name: "myHref", url: "https://joe-page-software.gitbook.io/hubitat-dashboard/tiles/location-life360/life360+#configuration", title: "Step-by-step instructions", style: "external", width: 6
 }
@@ -321,12 +334,23 @@ private void consumeButtonResults() {
 }
 
 /**
- * Setup is complete once every STEP has a value and a location fetch has succeeded, and the token isn't
- * flagged as expired. Until then the main page shows STEP 1–5 inline, as on a first install.
+ * Setup is complete once the app is installed, every STEP has a value, HOME is still one of the fetched
+ * places, a location fetch has succeeded, and the token isn't flagged as expired. Until then the main page
+ * shows STEP 1–5 inline, as on a first install.
  */
 private boolean isSetupComplete() {
-    return !isEmpty(settings.access_token) && !isEmpty(settings.circle) && !isEmpty(settings.place) &&
+    return isAppInstalled() && !isEmpty(settings.access_token) && !isEmpty(settings.circle) && homePlaceExists() &&
         !isEmpty(settings.users) && state.lastSuccessMs != null && !state.tokenLikelyExpired
+}
+
+/** False until the first Done, which runs installed(): no devices or polling exist before that. */
+private boolean isAppInstalled() {
+    return app.getInstallationState() == "COMPLETE"
+}
+
+/** False if HOME isn't picked, or was dropped by a later Fetch Places (another circle, or deleted in Life360). */
+private boolean homePlaceExists() {
+    return !isEmpty(settings.place) && state.places?.any { it.id == settings.place }
 }
 
 /**
@@ -339,10 +363,25 @@ private String statusLine() {
     int count = settings.users?.size() ?: 0
     String members = (count == 1) ? "1 member" : "${count} members"
     // state.message holds the current error banner (watchdog, rate limit, transient errors), shown just above
-    String label = isEmpty(state.message) ? "<b style='color:#2e7d32'>&#10003; Connected</b>" : "<b style='color:#b26a00'>&#9888; See message above</b>"
-    return "<div style='border:1px solid #c8e6c9;background:#f1f8f1;border-radius:4px;padding:8px 12px'>" +
+    String problem = null
+    if (!isEmpty(state.message)) problem = "See message above"
+    else if (pollFreqSecs() <= 0) problem = "Polling is disabled"
+    else if (isUpdateOverdue()) problem = "No recent update"
+    String label = problem ? "<b style='color:#b26a00'>&#9888; ${problem}</b>" : "<b style='color:#2e7d32'>&#10003; Connected</b>"
+    String boxColors = problem ? "border:1px solid #ffe0b2;background:#fff8e1" : "border:1px solid #c8e6c9;background:#f1f8f1"
+    return "<div style='${boxColors};border-radius:4px;padding:8px 12px'>" +
         "${label} &middot; ${htmlText(circleName)} &middot; Home: ${htmlText(homeName)} &middot; ${members}<br>" +
         "<small style='color:#555'>Last successful update: ${ageText(state.lastSuccessMs as Long)}</small></div>"
+}
+
+/**
+ * True when about 3 polls in a row (at least 3 minutes) brought no successful fetch. Network failures set no
+ * state.message, so this shows them well before the watchdog does. lastSuccessMs is only written about once
+ * a minute, hence the 3-minute floor.
+ */
+private boolean isUpdateOverdue() {
+    long ageMs = new Date().getTime() - ((state.lastSuccessMs ?: 0L) as long)
+    return ageMs > Math.max(pollFreqSecs() * 3L, 180L) * 1000L
 }
 
 /** "36s ago", "4 min ago" or "2 hr ago" for an epoch-ms timestamp. */

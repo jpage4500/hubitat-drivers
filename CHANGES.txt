@@ -49,3 +49,4 @@
 12/22
 - Chromecast+: new Play announcements from File Manager setting for speakers that skip short ones
 - Chromecast+: log a warning when a speaker reports an error playing an announcement
+- Life360+: the main page warns when updates have stopped or polling is disabled
