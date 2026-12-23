@@ -52,18 +52,6 @@
 11/22
 - Chromecast+: fixed showImage sometimes leaving a blank cast screen for 5 minutes
 
-12/07
-- Chromecast+: a Cast group Google moves to another speaker is followed instead of going silent
-- Chromecast+: Refresh Devices no longer adds a duplicate device for a Cast group
-
-12/08
-- Chromecast+: a Cast group bouncing between speakers is no longer given up on for 30 min
-
-12/10
-- Chromecast+: a moved Cast group is found within seconds instead of at the next minute's poll
-- Chromecast+: a command sent while a device is briefly unreachable plays once it's back
-- Chromecast+: a speaker that drops off the network is retried after 30 s instead of 5 min
-
 12/15
 - File Manager+: blocked file access through the Hubitat cloud, local network only
 - File Manager+: the dashboard no longer saves the access token in the browser, and the download log no longer shows it
@@ -80,3 +68,7 @@
 - Chromecast+: a picture that fails to load no longer cuts off an announcement
 - Chromecast+: a timed picture that fails to load no longer leaves a blank cast screen
 - Chromecast+: a picture shown during an announcement no longer leaves the volume changed
+- Chromecast+: a Cast group that Google moves to another speaker is found again, usually within seconds, instead of going silent
+- Chromecast+: Refresh Devices no longer adds a duplicate device for a Cast group that moved
+- Chromecast+: a command sent while a device is briefly unreachable plays once it's back (within 60 s)
+- Chromecast+: a device that drops off the network is retried after 30 s instead of 5 min
