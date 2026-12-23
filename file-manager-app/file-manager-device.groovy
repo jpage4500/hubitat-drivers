@@ -300,7 +300,7 @@ def downloadFile(String filename) {
             sendEvent(name: "lastOperationTime", value: new Date().format("yyyy-MM-dd HH:mm:ss"))
             
             log.debug "File downloaded successfully: ${filename} (${content.length} bytes)"
-            log.info "Download URL: ${publicUrl}"
+            log.info "Download link ready: ${filename}"
             
             return publicUrl
         } else {

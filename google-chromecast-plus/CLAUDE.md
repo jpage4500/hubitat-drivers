@@ -167,6 +167,22 @@ hub-served Speak clips on the Hub was never pinned down; the isolation tests to 
 Hub: (a) Play Track the hub's own `http://<hubIP>/tts/<hash>.mp3` URL — clean vs clipped separates file/serving
 from the Speak path; (b) Speak with the announcement volume blank — tests the pre-load `SET_VOLUME`.
 
+### Short announcements silent on the 2025 Google Home Speaker — OPT-IN FIX, needs on-hub confirmation
+Reported 2026-12 (community thread post 143, tested with the built-in integration and by casting from a PC): clips
+of ~1.2 s and under report PLAYING, then IDLE with `idleReason: ERROR`, and nothing is heard; 1.96 s and up play.
+The byte-identical file plays from `/local/`. The reporter's cause: the hub answers a plain GET for `/tts/` with
+`206 Partial Content`. The serving path is well established as the problem; the 206 as the exact trigger is not
+proven. Older speakers are unaffected. It *might* also explain the Nest Hub clipping above — untested.
+
+- **`ttsFromFiles`** ("Play announcements from File Manager", per device, default **off**): `localTtsUrl()` downloads
+  the clip, writes it with `uploadHubFile`, and plays `/local/chromecast-tts-<deviceId>-<0|1>.mp3?v=<ms>`. Two files
+  in turn so back-to-back announcements don't overwrite a clip still being fetched; `?v=` defeats caching of the
+  reused name. Every failure falls back to the `/tts/` URL. Files are deleted when the setting is turned off or the
+  device is removed. Off by default because it changes the serving path and adds a download + write per announcement.
+- **`warnTtsError()`** logs a warning naming the setting on PLAYING → IDLE/`ERROR`. That used to look like a normal
+  finish, and `ttsStartCheck` can't see it because playback "started".
+- Unverified on a hub: that a driver can `httpGet` its own `/tts/` URL, and that `/local/` accepts a query string.
+
 ### playTextAndResume / -Restore didn't restore anything — FIXED (needs on-hub confirmation)
 Reported 2026-08-08: Spotify was playing on a Nest device, `playTextAndResume` spoke, Spotify never came back.
 Logs showed the announcement finish, then a `LOAD` of `spotify:track:2noGBukdFPCt7m5ZXnDKor` → **LOAD_FAILED**,
@@ -223,7 +239,7 @@ as audio and the DMR answered **LOAD_FAILED**. Image extensions (`.jpg/.jpeg/.pn
 `BUFFERED`. The DMR reports a displayed image as `PAUSED` (after a brief `IDLE`) and keeps it up indefinitely.
 
 `showImage(url, seconds, volume)` (child command). Bookkeeping is one `@Field imageSess` map per device
-(`url, secs, shown, armed, restoreVol, imageVol, mediaSessionId, sessionId, loadSent, loadReqId, timedOut, pendingRestore`);
+(`url, secs, shown, armed, restoreVol, imageVol, mediaSessionId, sessionId, loadSent, loadReqId, timedOut, pendingRestore, prevUrl`);
 cross-thread, so not `state`. Reworked 2026-11-16 after the PR #108 review.
 
 - **Content type.** `showImage` passes an explicit type through `playMedia` → `startMedia` → `sendMediaLoad`:
@@ -256,10 +272,17 @@ cross-thread, so not `state`. Reworked 2026-11-16 after the PR #108 review.
 - **Lost LOAD (`imageSendCheck`, 2026-11-22).** Seen once on the Nest Hub: `showImage` at 14:47:10, DMR launched, no LOAD, no warning, DMR idle until it exited 5 min later and the volume stayed at the image level. Likely cause (debug logs were off): a `parse()` overlapping the command wrote back an older `state`, losing `pendingActions`/`conn`. 6 s after `showImage`, if `loadSent` is unset, the check re-queues the LOAD once, then gives up and restores the volume. A normal image returns on its first line.
 - **Announcement / track over an image** (`handOverImageVolume`): the image entry is dropped and its timer and
   restore cancelled. A `restore`/`resume` announcement takes over the image's original volume as its own restore
-  target; one with no restore and no volume of its own puts the image's volume back first; a track does the same.
-  **Limit, found while testing:** on the Nest Hub the announcement's own restore doesn't run when the DMR is
-  already up (always true over an image) — see "Announcement restore lost when the DMR is warm" above. So today
-  the device ends at the announcement's volume instead of the pre-image one; it no longer flips mid-speech.
+  target. An announcement with no volume of its own first puts the image's original volume back, so it isn't spoken
+  at the image's level; a track does the same. An announcement *with* a volume still depends on its own restore,
+  which can be lost when the DMR is already up (always true over an image) - see "Announcement restore lost when the
+  DMR is warm" above.
+- **Image over an announcement** (`takeOverAnnounceVolume`): `startMedia` ends the announcement without its restore,
+  so the image takes over `state.ttsRestore.volume` as its own (even an untimed image with no volume).
+- **Media errors are matched by requestId** (`ttsLoadReq`): while an announcement is active, an error for any other
+  LOAD (the picture it replaced) is ignored instead of ending the announcement.
+- **A timed image that never showed closes the cast session** (`stopFailedImage`, from the LOAD_FAILED, watchdog and
+  never-sent paths), if it is still the session it was loaded on and nothing else is on screen. That also stops a
+  camera answering after the watchdog from putting up a picture with no timer.
 
 ## Related findings (came up during TTS debugging)
 

@@ -87,6 +87,9 @@ Most reports are about announcements, so start here.
 ### The first word is cut off
 The speaker's amp is still waking up. Raise that device's **Lead-in delay** (device preferences) — try `0.5`–`2` seconds; fractions like `0.3` are fine. It's per device, so only the device that clips pays the extra latency; displays generally need more than plain speakers.
 
+### Short announcements are silent
+On the 2025 **Google Home Speaker**, a short message ("Back door open") may only make the start-up bleep and never speak, while longer ones play fine. Turn on **Play announcements from File Manager** in that device's preferences. Each announcement is then copied to the hub's File Manager and played from there, which adds a small delay. It's off by default because other speakers don't need it. When a speaker reports this kind of failure, the driver logs a warning.
+
 ### The announcement cuts off after ~2 seconds
 That was the built-in integration's signature bug and should be fixed here. If you still see it, it usually means the connection is dropping — enable debug logging (below) and report it.
 

@@ -3,8 +3,10 @@ import java.net.SocketTimeoutException
 import groovy.transform.Field
 import java.util.concurrent.ConcurrentHashMap
 
-// Memory-only timestamps (lastMembersPollMs, etagChangedMs-<memberId>, locTs-<memberId>, noEtagWarnMs), keyed "<appId>-<name>" (use rtGet/rtSet). Lost on reboot, which is right: the roster refreshes and the unchanged-etag clock restarts.
+// Memory-only values (lastMembersPollMs, fastTimerOn, inTransit-<memberId>, timingSinceMs, lastFetch-<memberId>, forceUpdate-<memberId>, etagChangedMs-<memberId>, locTs-<memberId>, noEtagWarnMs), keyed "<appId>-<name>" (use rtGet/rtSet). Lost on reboot, which is right: the roster refreshes and the unchanged-etag clock restarts.
 @Field static final ConcurrentHashMap RUNTIME = new ConcurrentHashMap()
+// Timing Stats, keyed "<appId>-<function>": [runs, totalMs, maxMs]. Memory-only, collected only with timingStats on.
+@Field static final ConcurrentHashMap TIMING = new ConcurrentHashMap()
 
 @Field static final int    TOKEN_EXPIRED_POLL_SECS         = 300   // slow-poll rate when token is flagged expired
 @Field static final int    AUTH_FAIL_THRESHOLD             = 3     // consecutive 401/403s before flagging token expired
@@ -14,20 +16,30 @@ import java.util.concurrent.ConcurrentHashMap
 @Field static final int    SECS_PER_HOUR                   = 3600  // seconds per hour
 @Field static final int    RATE_LIMIT_BUFFER_SECS          = 10    // extra seconds added to Retry-After on 429
 @Field static final int    RATE_LIMIT_FALLBACK_SECS        = 60    // fallback Retry-After when header is absent
+@Field static final int    RATE_LIMIT_MAX_SECS             = 900   // cap on Retry-After
 @Field static final int    FORCE_UPDATE_FETCH_DELAY_SECS   = 6     // seconds to wait after force-update before re-fetching (~5s for Life360 to push fresh GPS)
 @Field static final int    CIRCLES_API_VERSION             = 4     // Life360 API version for the /circles endpoint
 @Field static final int    MAX_BACKOFF_SHIFT               = 6     // max bit-shift for exponential backoff (caps at 2^6 = 64× base interval)
 @Field static final int    MEMBERS_REFRESH_SECS            = 900   // how often the roster (/members) is re-read — membership rarely changes, so never hit it faster than this even at a fast pollFreq
 @Field static final int    MEMBERS_RETRY_NO_ROSTER_SECS    = 300   // retry rate while there is no roster yet
-@Field static final int    STALE_ETAG_SECS                 = 240   // unchanged etag this long (a moving phone's fixes are at most ~60 s apart) and Life360 still says in transit -> treated as not moving
+@Field static final int    STALE_ETAG_SECS                 = 240   // unchanged etag this long (a moving phone's fixes are at most ~60 s apart) and Life360 still says in transit -> Early Parked Detection (if on) shows inTransit false
 @Field static final String LIFE360_BASE_URL_V3             = "https://api-cloudfront.life360.com/v3"
 @Field static final String LIFE360_BASE_URL_V4             = "https://api-cloudfront.life360.com/v4"
+@Field static final String LIFE360_BASE_URL_V6             = "https://api-cloudfront.life360.com/v6"
+@Field static final double PLACE_MIN_ACCURACY_M            = 100d  // Place Alerts: a fix less accurate than max(place radius, this) can't decide in or out
+@Field static final double PLACE_EXIT_BUFFER_M             = 50d   // Place Alerts: leaving needs radius + max(this, 25% of radius), so edge jitter doesn't flip in and out
+@Field static final long   PLACE_FLUSH_LATE_MS             = 15000L // Place Alerts: the slow tick sends a held alert its own job has missed by this much
+@Field static final int    PLACE_POLL_SLACK_SECS           = 30    // Place Alerts: an alert is held at least one poll interval plus this, so the next reply can cancel it
+@Field static final int    PLACE_ALERT_LOG_SIZE            = 5     // Place Alerts: recent alerts kept for the status section
+@Field static final double EARTH_RADIUS_M                  = 6372800d  // mean Earth radius, same value as the driver's haversine
+@Field static final String PLACE_ARRIVE_MSG                = "%name% arrived at %place%"
+@Field static final String PLACE_LEAVE_MSG                 = "%name% left %place%"
 
-// Per-member state key prefixes, by scope. SESSION keys are session-bound and dropped on
-// auth failure (clearSessionCache); IDENTITY keys outlive a re-auth. Removing a member drops
+// Per-member state key prefixes, by scope. SESSION keys (backoff) are dropped on auth failure
+// and reboot (clearSessionCache); IDENTITY keys, including etags, outlive both. Removing a member drops
 // both (cleanupMemberState). Single source of truth so the two cleanup paths can't drift.
-@Field static final List<String> MEMBER_STATE_PREFIXES_SESSION  = ["etag-", "transientCount-", "transientUntilMs-"]
-@Field static final List<String> MEMBER_STATE_PREFIXES_IDENTITY = ["inTransit-", "fastChain-"]
+@Field static final List<String> MEMBER_STATE_PREFIXES_SESSION  = ["transientCount-", "transientUntilMs-"]
+@Field static final List<String> MEMBER_STATE_PREFIXES_IDENTITY = ["etag-", "inTransit-", "placesIn-", "placePending-"]
 
 // 5xx statuses that are a permanent server-side "no" rather than a blip worth retrying. Every
 // other 5xx — Life360 origin 500/502/503/504 and the Cloudflare edge codes 520-530 — heals on
@@ -71,6 +83,9 @@ definition(
 
 preferences {
     page(name: "mainPage")
+    page(name: "setupPage")
+    page(name: "advancedPage")
+    page(name: "placeAlertsPage")
 }
 
 mappings {
@@ -83,88 +98,48 @@ mappings {
 }
 
 /**
- * starting page
- * - if we have an auth token, jump to circlesPage to select circle -> members
- * - otherwise, show phone number login page
+ * Main page: a status line, Setup (STEP 1–5 inline until setup is complete, then a link to setupPage),
+ * Polling, a Place Alerts link (once setup is complete), Notifications (token-expiry alerts), Map View, and a
+ * link to advancedPage.
+ * Setting names are the same on every page; Hubitat stores settings by name, not by page.
  */
 def mainPage() {
-    // One-shot flags: button handlers set these so the result survives the one re-render
-    // after the button press. On every other page open we clear stale state.
-    if (state.tokenStatusPending) {
-        state.tokenStatusPending = false
-    } else {
-        state.tokenStatus = null
-    }
-    if (state.forceUpdateStatusPending) {
-        state.forceUpdateStatusPending = false
-    } else {
-        state.forceUpdateStatus = null
-    }
+    consumeButtonResults()
+    boolean setupDone = isSetupComplete()
     dynamicPage(name: "mainPage", install: true, uninstall: true) {
         section() {
-            href name: "myHref", url: "https://joe-page-software.gitbook.io/hubitat-dashboard/tiles/location-life360/life360+#configuration", title: "Step-by-step instructions", style: "external", width: 6
+            instructionsLink()
             showMessage(state.message)
-        }
-        section(header("STEP 1: Access Token")) {
-            input 'access_token', 'text', title: 'Access Token', required: true, defaultValue: '', submitOnChange: true, width: 6
-            if (!isEmpty(access_token)) {
-                input("checkTokenBtn", "button", title: "Check Token")
-                if (state.tokenStatus) paragraph state.tokenStatus
+            if (setupDone) {
+                paragraph statusLine()
+                input("fetchLocationsBtn", "button", title: "Refresh Now")
             }
         }
 
-        if (!isEmpty(access_token)) {
-            section(header("STEP 2: Life360 Circles")) {
-                input("fetchCirclesBtn", "button", title: "Fetch Circles")
-
-                if (!isEmpty(state.circles)) {
-                    input "circle", "enum", multiple: false, required: true, title: "Life360 Circle", options: state.circles.collectEntries { [it.id, it.name] }, submitOnChange: true, width: 6
-                }
+        if (setupDone) {
+            section(header("Setup")) {
+                href name: "setupHref", page: "setupPage", title: "Setup \u2713", description: "Access token, circle, home and members", width: 6
             }
-
-            section(header("STEP 3: Select HOME")) {
-                input("fetchPlacesBtn", "button", title: "Fetch Places")
-
-                if (!isEmpty(state.places)) {
-                    paragraph "Please select the ONE Life360 Place that matches your Hubitat location: ${location.name}"
-                    def thePlaces = state.places.collectEntries { [it.id, it.name] }
-                    def sortedPlaces = thePlaces.sort { a, b -> a.value <=> b.value }
-                    input "place", "enum", multiple: false, required: true, title: "Life360 Places: ", options: sortedPlaces, submitOnChange: true, width: 6
-                }
-            }
-
-            section(header("STEP 4: Select Members to track")) {
-                input("fetchMembersBtn", "button", title: "Fetch Members")
-
-                if (!isEmpty(state.members)) {
-                    def theMembers = state.members.collectEntries { [it.id, "${it.firstName ?: ''} ${it.lastName ?: ''}".trim() ?: it.id] }
-                    def sortedMembers = theMembers.sort { a, b -> a.value <=> b.value }
-                    input "users", "enum", multiple: true, required: false, title: "Life360 Members: ", options: sortedMembers, submitOnChange: true, width: 6
-                }
-            }
-
-            section(header("STEP 5: Verify Connectivity")) {
-                paragraph "<small style='color:#666'>Pulls current data for every selected member. Use this to confirm setup before saving.  If it fails, check the access token (STEP 1) and try again.</small>"
-                input("fetchLocationsBtn", "button", title: "Fetch Locations")
-                Long lastSuccessMs = state.lastSuccessMs as Long
-                if (lastSuccessMs) {
-                    long ageSec = (long)((new Date().getTime() - lastSuccessMs) / 1000L)
-                    String ageStr = (ageSec < SECS_PER_MIN) ? "${ageSec}s ago"
-                        : (ageSec < SECS_PER_HOUR) ? "${(long)(ageSec / SECS_PER_MIN)} min ago"
-                        : "${(long)(ageSec / SECS_PER_HOUR)} hr ago"
-                    paragraph "<small style='color:#080'>\u2713 Last successful fetch: ${ageStr}</small>"
-                }
-            }
+        } else {
+            setupSections("mainPage")
         }
 
-        section(header("Polling")) {
+        section(header("Polling") + scrollToTopOnOpen("mainPage")) {
             input(name: "pollFreq", type: "enum", title: "Default Refresh Rate", required: true, defaultValue: "60", width: 6, options: ['10': '10 seconds', '15': '15 seconds', '30': '30 seconds', '60': '1 minute', '180': '3 minutes', '300': '5 minutes', '0': 'Disabled'])
             input(name: "dynamicPolling", type: "bool", defaultValue: false, submitOnChange: true, title: "Enable Dynamic Polling", description: "Increase polling frequency to 'Dynamic Refresh Rate' when a member is in motion. Polling returns to 'Default Refresh Rate' once they've stopped. Only engages when the Dynamic Refresh Rate is faster than the Default Refresh Rate.")
             if (settings.dynamicPolling) {
                 input(name: "dynamicPollFreq", type: "enum", title: "Dynamic Refresh Rate", required: false, defaultValue: "20", width: 6, options: ['5': '5 seconds', '10': '10 seconds', '20': '20 seconds', '30': '30 seconds'])
             }
+            input(name: "parkedClamp", type: "bool", defaultValue: false, title: "Early Parked Detection", description: "Show a phone as not moving sooner: when Life360 still says moving but has sent nothing new for 4 minutes and the last speed was under 3.5 mph. A phone showing not moving only shows a start at 1 mph or faster, which ignores 0 mph moving blips, or 3.5 mph if this setting parked it. Each member device can override this.")
         }
 
+        if (setupDone) {
+            section(header("Place Alerts")) {
+                href name: "placeAlertsHref", page: "placeAlertsPage", title: "Place Alerts", description: placeAlertsSummary(), width: 6
+            }
+        }
+
+        // On the main page, not Advanced: these alerts only help if they were set up before the token expires
         section(header("Notifications")) {
             input(name: "notifyTokenExpiry", type: "bool", defaultValue: true, submitOnChange: true, title: "Enable Token Expiry Notifications", description: "Master switch for token-expiry alerts. Turn off to silence all alerts without removing your notification devices.")
             if (settings.notifyTokenExpiry != false) {
@@ -176,48 +151,337 @@ def mainPage() {
             }
         }
 
-        section(header("Logging")) {
-            paragraph "<small style='color:#666'>Controls what appears in Hubitat's app/device logs. Turn the privacy switches OFF when sharing logs publicly.</small>"
-            input(name: "logEnable", type: "bool", defaultValue: false, submitOnChange: true, title: "Enable Debug Logging", description: "Enable extra logging for debugging.")
-            input(name: "logRawPayload", type: "bool", defaultValue: false, submitOnChange: true, title: "Log Raw API Diagnostics", description: "Verbose. Logs sensitive data (GPS, partial token, cookies, payloads). Debug only — don't share resulting logs.")
-            input(name: "logShowNames", type: "bool", defaultValue: true, submitOnChange: true, title: "Include Names and Places in Logs", description: "When on, logs show member/place/circle names. Turn off for privacy (UUIDs only) — useful when sharing logs for debugging.")
-            input(name: "logShowMapsLink", type: "bool", defaultValue: true, submitOnChange: true, title: "Include Google Maps Link in Logs", description: "When a member moves, include a clickable Google Maps link to their coordinates in the info log. Turn off to keep coordinates out of logs.")
-            input(name: "logHeartbeat", type: "bool", defaultValue: true, submitOnChange: true, title: "Heartbeat Logging")
-            paragraph "<small style='color:#666'>On: A heartbeat line is logged after each routine roster refresh, about every 15 minutes (member count and connection summary). Not logged on Done or Fetch Members.<br>Off: No heartbeat line.</small>"
-            input(name: "logDrivingTransitions", type: "bool", defaultValue: true, submitOnChange: true, title: "Driving Logging")
-            paragraph "<small style='color:#666'>On: Each poll of a member in motion is logged.<br>Off: Only when a member starts or stops moving is logged.</small>"
-            input(name: "logUnits", type: "enum", defaultValue: "life360", title: "Units (all members)",
-                description: "Units for speed and distance in logs and device attributes. Overrides each member device's own setting when set to anything other than 'Follow Life360 app'.",
-                options: ["life360": "Follow Life360 app (recommended)", "hubitat": "Follow Hubitat system (°F → miles, °C → km)", "imperial": "Miles / mph", "metric": "Kilometers / kph"])
-        }
-
         section(header("Map View")) {
-            input(name: "googleMapsApiKey", type: "text", title: "Google Maps API Key (optional)", required: false, defaultValue: "", submitOnChange: true, width: 6)
-            paragraph "<small style='color:#666'>If a Google Maps API Key is set, the map view uses Google Maps. Otherwise OpenStreetMap is used (no key required).<br><b style='color:#a00'>Security:</b> the key is embedded in the page HTML and visible to anyone who can load the map. Restrict it in Google Cloud Console (APIs &amp; Services --> Credentials) with HTTP-referrer + API restrictions so a leaked key can't be abused.</small>"
             String viewUrl = getViewUrl()
             if (viewUrl) {
                 paragraph "<a href='${viewUrl}' target='_blank'>Open Map View</a><br><small style='color:#888'>${viewUrl}</small>"
                 input("revokeViewLinkBtn", "button", title: "Revoke Map Link")
             } else {
                 input("generateViewLinkBtn", "button", title: "Generate Map Link")
-                paragraph "<small style='color:#888'>In Apps Code, open the ⋮ menu (top-right of the editor) and enable OAuth, then click 'Generate Map Link'.</small>"
+                paragraph "<small style='color:#888'>In Apps Code, open the \u22ee menu (top-right of the editor) and enable OAuth, then click 'Generate Map Link'.</small>"
             }
         }
 
-        if (!isEmpty(access_token) && !isEmpty(settings.users) && !isEmpty(state.members)) {
-            section(header("Force Update")) {
+        section(header("More")) {
+            href name: "advancedHref", page: "advancedPage", title: "Advanced Settings", description: "Units, map provider, logging and troubleshooting", width: 6
+        }
+    }
+}
+
+/**
+ * Place Alerts: a notification when a watched member arrives at or leaves a watched Life360 Place.
+ * Detection runs in checkPlaceAlerts() on every new location fix.
+ */
+def placeAlertsPage() {
+    consumeButtonResults()
+    dynamicPage(name: "placeAlertsPage", title: "Place Alerts") {
+        section() {
+            applyNote()
+        }
+        section(header("Place Alerts") + scrollToTopOnOpen("placeAlertsPage")) {
+            paragraph "<small style='color:#666'>Get a notification when a member arrives at or leaves a Life360 Place. Create places and set their size in the Life360 app.</small>"
+            input(name: "placeAlertsEnabled", type: "bool", defaultValue: false, submitOnChange: true, title: "Enable Place Alerts")
+        }
+
+        if (settings.placeAlertsEnabled) {
+            section(header("What to Watch")) {
+                Map placeOptions = (state.places ?: []).collectEntries { [it.id, it.name] }.sort { a, b -> a.value <=> b.value }
+                input(name: "placeAlertPlaces", type: "enum", title: "Places", multiple: true, required: false, options: placeOptions, submitOnChange: true, width: 6)
+                input("refreshPlacesBtn", "button", title: "Refresh Places")
+                if (state.placesRefreshStatus) paragraph state.placesRefreshStatus
+                paragraph "<small style='color:#666'>${placeOptions.size()} places in Life360. New places show up here within about 15 minutes, or tap Refresh Places.</small>"
+                input(name: "placeAlertMembers", type: "enum", title: "Members", multiple: true, required: false, options: trackedMemberOptions(), submitOnChange: true, width: 6)
+                input(name: "placeAlertWhen", type: "enum", title: "Alert When", defaultValue: "both", width: 6, options: ["both": "Arrives and leaves", "arrive": "Arrives", "leave": "Leaves"])
+            }
+
+            section(header("Send To")) {
+                input(name: "placeAlertDevices", type: "capability.notification", title: "Notify Devices", multiple: true, required: false, submitOnChange: true, width: 6)
+                paragraph ""   // full-width spacer: the messages start on their own row, below the device selector
+                input(name: "placeArriveMsg", type: "text", title: "Arrive Message", defaultValue: PLACE_ARRIVE_MSG, required: false, submitOnChange: true, width: 6)
+                input(name: "placeLeaveMsg", type: "text", title: "Leave Message", defaultValue: PLACE_LEAVE_MSG, required: false, submitOnChange: true, width: 6)
+                paragraph "<small style='color:#666'>Fill-ins: %name% (the member's first name), %place%, %time%</small>"
+            }
+
+            section(header("False Alerts")) {
+                input(name: "placeAlertShortStop", type: "enum", title: "Ignore Short Stops", defaultValue: "2", width: 6, options: ["0": "Off", "1": "1 minute", "2": "2 minutes", "5": "5 minutes", "10": "10 minutes"])
+                paragraph "<small style='color:#666'>If a member leaves a place within this time of arriving, no alerts are sent. This stops driving past a place from sending false alerts. Arrive alerts wait this long before they're sent.</small>"
+                input(name: "placeAlertShortTrip", type: "enum", title: "Ignore Short Trips", defaultValue: "2", width: 6, options: ["0": "Off", "1": "1 minute", "2": "2 minutes", "5": "5 minutes", "10": "10 minutes"])
+                paragraph "<small style='color:#666'>If a member leaves a place and comes back within this time, no alerts are sent. This stops GPS drift at the edge of a place from sending false alerts. Leave alerts wait this long before they're sent.<br>Both waits last at least until the next location check, so they can be longer with a slow refresh rate.</small>"
+            }
+
+            section(header("Status")) {
+                paragraph placeStatusHtml()
+                input("placeAlertTestBtn", "button", title: "Send Test Alert")
+                if (state.placeAlertTestStatus) paragraph state.placeAlertTestStatus
+            }
+        }
+    }
+}
+
+/**
+ * STEP 1–5 on their own page, reached from the main page once setup is complete.
+ */
+def setupPage() {
+    consumeButtonResults()
+    dynamicPage(name: "setupPage", title: "Setup") {
+        section() {
+            instructionsLink()
+            showMessage(state.message)
+            applyNote()
+        }
+        setupSections("setupPage")
+    }
+}
+
+/**
+ * Settings that are set once or only used for troubleshooting: units, map provider, logging,
+ * Force Update and diagnostics.
+ */
+def advancedPage() {
+    consumeButtonResults()
+    dynamicPage(name: "advancedPage", title: "Advanced Settings") {
+        section() {
+            applyNote()
+        }
+        section(header("Units") + scrollToTopOnOpen("advancedPage")) {
+            input(name: "logUnits", type: "enum", defaultValue: "life360", title: "Units (all members)",
+                description: "Units for speed and distance in logs and device attributes. Overrides each member device's own setting when set to anything other than 'Follow Life360 app'.",
+                options: ["life360": "Follow Life360 app (recommended)", "hubitat": "Follow Hubitat system (\u00b0F \u2192 miles, \u00b0C \u2192 km)", "imperial": "Miles / mph", "metric": "Kilometers / kph"])
+        }
+
+        section(header("Map Provider")) {
+            input(name: "googleMapsApiKey", type: "text", title: "Google Maps API Key (optional)", required: false, defaultValue: "", submitOnChange: true, width: 6)
+            paragraph "<small style='color:#666'>If a Google Maps API Key is set, the map view uses Google Maps. Otherwise OpenStreetMap is used (no key required).<br><b style='color:#a00'>Security:</b> the key is embedded in the page HTML and visible to anyone who can load the map. Restrict it in Google Cloud Console (APIs &amp; Services --> Credentials) with HTTP-referrer + API restrictions so a leaked key can't be abused.</small>"
+        }
+
+        section(header("Logging")) {
+            paragraph "<small style='color:#666'>Controls what appears in Hubitat's app/device logs. Turn the privacy switches OFF when sharing logs publicly.</small>"
+            input(name: "logEnable", type: "bool", defaultValue: false, submitOnChange: true, title: "Enable Debug Logging", description: "Enable extra logging for debugging.")
+            input(name: "logHeartbeat", type: "bool", defaultValue: true, submitOnChange: true, title: "Heartbeat Logging")
+            paragraph "<small style='color:#666'>On: A heartbeat line is logged after each routine roster refresh, about every 15 minutes (member count and connection summary). Not logged on Done or Fetch Members.<br>Off: No heartbeat line.</small>"
+            input(name: "logDrivingTransitions", type: "bool", defaultValue: true, submitOnChange: true, title: "Driving Logging")
+            paragraph "<small style='color:#666'>On: Each poll of a member in motion is logged.<br>Off: Only when a member starts or stops moving is logged.</small>"
+            input(name: "logShowNames", type: "bool", defaultValue: true, submitOnChange: true, title: "Include Names and Places in Logs", description: "When on, logs show member/place/circle names. Turn off for privacy (UUIDs only) \u2014 useful when sharing logs for debugging.")
+            input(name: "logShowMapsLink", type: "bool", defaultValue: true, submitOnChange: true, title: "Include Google Maps Link in Logs", description: "When a member moves, include a clickable Google Maps link to their coordinates in the info log. Turn off to keep coordinates out of logs.")
+        }
+
+        section(header("Troubleshooting")) {
+            boolean showForceUpdate = !isEmpty(access_token) && !isEmpty(settings.users) && !isEmpty(state.members)
+            if (showForceUpdate) {
+                paragraph subHeader("Force Update", true)
                 paragraph "<small style='color:#666'>Push a location-update request to a member's phone. Life360 will ask the device for a fresh GPS fix (~5 seconds).</small>"
-                def forceMembers = state.members
-                    .findAll { settings.users.contains(it.id) }
-                    .collectEntries { [it.id, "${it.firstName ?: ''} ${it.lastName ?: ''}".trim() ?: it.id] }
-                    .sort { a, b -> a.value <=> b.value }
-                input "forceUpdateMember", "enum", multiple: false, required: false, title: "Member", options: forceMembers, submitOnChange: true, width: 6
+                input "forceUpdateMember", "enum", multiple: false, required: false, title: "Member", options: trackedMemberOptions(), submitOnChange: true, width: 6
                 input("forceUpdateBtn", "button", title: "Force Update")
                 if (state.forceUpdateStatus) paragraph state.forceUpdateStatus
             }
+
+            paragraph subHeader("Diagnostics", !showForceUpdate)
+            input(name: "logRawPayload", type: "bool", defaultValue: false, submitOnChange: true, title: "Log Raw API Diagnostics", description: "Verbose. Logs sensitive data (GPS, partial token, cookies, payloads). Debug only \u2014 don't share resulting logs.")
+            input(name: "timingStats", type: "bool", defaultValue: false, submitOnChange: true, title: "Collect Timing Stats", description: "Count and time the app's main functions, in memory only. Resets on reboot or when turned off.")
+            if (settings.timingStats) paragraph timingTable() else if (rtGet("timingSinceMs") != null) clearTiming()
+        }
+    }
+}
+
+/**
+ * STEP 1–5 sections, shown inline on the main page until setup is complete and on setupPage after that.
+ * Called from inside a dynamicPage closure.
+ * @param pageName - the page showing the steps, for scrollToTopOnOpen()
+ */
+private void setupSections(String pageName) {
+    section(header("STEP 1: Access Token") + scrollToTopOnOpen(pageName)) {
+        input 'access_token', 'text', title: 'Access Token', required: true, defaultValue: '', submitOnChange: true, width: 6
+        if (!isEmpty(access_token)) {
+            input("checkTokenBtn", "button", title: "Check Token")
+            if (state.tokenStatus) paragraph state.tokenStatus
+        }
+    }
+
+    if (!isEmpty(access_token)) {
+        section(header("STEP 2: Life360 Circles")) {
+            input("fetchCirclesBtn", "button", title: "Fetch Circles")
+
+            if (!isEmpty(state.circles)) {
+                input "circle", "enum", multiple: false, required: true, title: "Life360 Circle", options: state.circles.collectEntries { [it.id, it.name] }, submitOnChange: true, width: 6
+            }
         }
 
+        section(header("STEP 3: Select HOME")) {
+            input("fetchPlacesBtn", "button", title: "Fetch Places")
+
+            if (!isEmpty(state.places)) {
+                paragraph "Please select the ONE Life360 Place that matches your Hubitat location: ${location.name}"
+                def thePlaces = state.places.collectEntries { [it.id, it.name] }
+                def sortedPlaces = thePlaces.sort { a, b -> a.value <=> b.value }
+                input "place", "enum", multiple: false, required: true, title: "Life360 Places: ", options: sortedPlaces, submitOnChange: true, width: 6
+            }
+        }
+
+        section(header("STEP 4: Select Members to track")) {
+            input("fetchMembersBtn", "button", title: "Fetch Members")
+
+            if (!isEmpty(state.members)) {
+                def theMembers = state.members.collectEntries { [it.id, "${it.firstName ?: ''} ${it.lastName ?: ''}".trim() ?: it.id] }
+                def sortedMembers = theMembers.sort { a, b -> a.value <=> b.value }
+                input "users", "enum", multiple: true, required: false, title: "Life360 Members: ", options: sortedMembers, submitOnChange: true, width: 6
+            }
+        }
+
+        section(header("STEP 5: Verify Connectivity")) {
+            paragraph "<small style='color:#666'>Pulls current data for every selected member. Use this to confirm setup before saving.  If it fails, check the access token (STEP 1) and try again.</small>"
+            input("fetchLocationsBtn", "button", title: "Fetch Locations")
+            Long lastSuccessMs = state.lastSuccessMs as Long
+            if (lastSuccessMs) {
+                paragraph "<small style='color:#080'>&#10003; Last successful fetch: ${ageText(lastSuccessMs)}</small>"
+                if (!isAppInstalled()) paragraph "<b>Press Done to finish installing.</b> Member devices are created and polling starts after that."
+            }
+        }
     }
+}
+
+/**
+ * Heading for a group of options inside one section (e.g. the parts of Troubleshooting). Every group after
+ * the first gets a divider line above it, so each group's options read as one block.
+ */
+private static String subHeader(String text, boolean first = false) {
+    String divider = first ? "" : "border-top:1px solid #d0d0d0;margin-top:14px;padding-top:18px;"
+    return "<div style='${divider}font-size:15px;font-weight:bold;color:#5b34d6'>${text}</div>"
+}
+
+/**
+ * Hubitat swaps pages in place and keeps the content area's scroll position, so a page opened from a link
+ * near the bottom of another page starts part-way down. This script scrolls to the top when a different
+ * page is shown, but not when the same page re-renders after a submitOnChange input, so changing a
+ * setting doesn't jump the page. Put it in one section title per page; a second copy on the same page
+ * does nothing.
+ * It resets every scrolled ancestor of a hidden marker rather than one container by id, so it keeps working if
+ * a firmware update renames or nests the hub's content container. If the hub UI doesn't run the script at all,
+ * nothing breaks: the page just opens where it was scrolled.
+ */
+private static String scrollToTopOnOpen(String pageName) {
+    return "<span id='l360top-${pageName}' style='display:none'></span>" +
+        "<script>(function(){var p='${pageName}';if(window.l360Page===p)return;window.l360Page=p;" +
+        "function go(retry){var m=document.getElementById('l360top-'+p);" +
+        "if(!m){if(retry)setTimeout(function(){go(false)},0);return;}" +
+        "for(var e=m.parentElement;e;e=e.parentElement){if(e.scrollTop>0)e.scrollTop=0;}window.scrollTo(0,0);}" +
+        "go(true);})();</script>"
+}
+
+/**
+ * Only the main page's Done runs updated(), which adds or removes member devices, pushes new units to
+ * phones that haven't moved, and forgets old positions once Place Alerts is off. Done on the other pages
+ * just goes back to the main page.
+ */
+private void applyNote() {
+    paragraph "<small style='color:#666'>To apply changes made here, go back to the main page and press <b>Done</b> there too.</small>"
+}
+
+private void instructionsLink() {
+    href name: "myHref", url: "https://joe-page-software.gitbook.io/hubitat-dashboard/tiles/location-life360/life360+#configuration", title: "Step-by-step instructions", style: "external", width: 6
+}
+
+/**
+ * One-shot button results: a handler sets a *StatusPending flag so its result survives the single re-render
+ * after the press. Every page calls this first, so opening any page afterwards clears the stale result.
+ */
+private void consumeButtonResults() {
+    if (state.tokenStatusPending) {
+        state.tokenStatusPending = false
+    } else {
+        state.tokenStatus = null
+    }
+    if (state.forceUpdateStatusPending) {
+        state.forceUpdateStatusPending = false
+    } else {
+        state.forceUpdateStatus = null
+    }
+    if (state.placeAlertTestStatusPending) {
+        state.placeAlertTestStatusPending = false
+    } else {
+        state.placeAlertTestStatus = null
+    }
+    if (state.placesRefreshStatusPending) {
+        state.placesRefreshStatusPending = false
+    } else {
+        state.placesRefreshStatus = null
+    }
+}
+
+/**
+ * Setup is complete once the app is installed, every STEP has a value, HOME is still one of the fetched
+ * places, a location fetch has succeeded, and the token isn't flagged as expired. Until then the main page
+ * shows STEP 1–5 inline, as on a first install.
+ */
+private boolean isSetupComplete() {
+    return isAppInstalled() && !isEmpty(settings.access_token) && !isEmpty(settings.circle) && homePlaceExists() &&
+        !isEmpty(settings.users) && state.lastSuccessMs != null && !state.tokenLikelyExpired
+}
+
+/** False until the first Done, which runs installed(): no devices or polling exist before that. */
+private boolean isAppInstalled() {
+    return app.getInstallationState() == "COMPLETE"
+}
+
+/** False if HOME isn't picked, or was dropped by a later Fetch Places (another circle, or deleted in Life360). */
+private boolean homePlaceExists() {
+    return !isEmpty(settings.place) && state.places?.any { it.id == settings.place }
+}
+
+/**
+ * Main page status line once setup is complete: circle, home place, member count and the age of the last
+ * successful location fetch.
+ */
+private String statusLine() {
+    String circleName = state.circles?.find { it.id == settings.circle }?.name ?: "Circle"
+    String homeName = state.places?.find { it.id == settings.place }?.name ?: "Home"
+    int count = settings.users?.size() ?: 0
+    String members = (count == 1) ? "1 member" : "${count} members"
+    // state.message holds the current error banner (watchdog, rate limit, transient errors), shown just above
+    String problem = null
+    if (!isEmpty(state.message)) problem = "See message above"
+    else if (pollFreqSecs() <= 0) problem = "Polling is disabled"
+    else if (isUpdateOverdue()) problem = "No recent update"
+    String label = problem ? "<b style='color:#b26a00'>&#9888; ${problem}</b>" : "<b style='color:#2e7d32'>&#10003; Connected</b>"
+    String boxColors = problem ? "border:1px solid #ffe0b2;background:#fff8e1" : "border:1px solid #c8e6c9;background:#f1f8f1"
+    return "<div style='${boxColors};border-radius:4px;padding:8px 12px'>" +
+        "${label} &middot; ${htmlText(circleName)} &middot; Home: ${htmlText(homeName)} &middot; ${members}<br>" +
+        "<small style='color:#555'>Last successful update: ${ageText(state.lastSuccessMs as Long)}</small></div>"
+}
+
+/**
+ * True when about 3 polls in a row (at least 3 minutes) brought no successful fetch. Network failures set no
+ * state.message, so this shows them well before the watchdog does. lastSuccessMs is only written about once
+ * a minute, hence the 3-minute floor.
+ */
+private boolean isUpdateOverdue() {
+    long ageMs = new Date().getTime() - ((state.lastSuccessMs ?: 0L) as long)
+    return ageMs > Math.max(pollFreqSecs() * 3L, 180L) * 1000L
+}
+
+/** "36s ago", "4 min ago" or "2 hr ago" for an epoch-ms timestamp. */
+private String ageText(Long ms) {
+    if (!ms) return "never"
+    long ageSec = (long)((new Date().getTime() - ms) / 1000L)
+    if (ageSec < SECS_PER_MIN) return "${ageSec}s ago"
+    if (ageSec < SECS_PER_HOUR) return "${(long)(ageSec / SECS_PER_MIN)} min ago"
+    return "${(long)(ageSec / SECS_PER_HOUR)} hr ago"
+}
+
+/** Escapes text from Life360 (circle and place names) for use inside a paragraph's HTML. */
+private static String htmlText(String s) {
+    if (s == null) return ""
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+/**
+ * Members tracked in Setup, as dropdown options (memberId -> full name), sorted by name.
+ */
+private Map trackedMemberOptions() {
+    if (isEmpty(settings.users) || isEmpty(state.members)) return [:]
+    return state.members
+        .findAll { settings.users.contains(it.id) }
+        .collectEntries { [it.id, "${it.firstName ?: ''} ${it.lastName ?: ''}".trim() ?: it.id] }
+        .sort { a, b -> a.value <=> b.value }
 }
 
 private String getViewUrl() {
@@ -241,7 +505,7 @@ def appButtonHandler(String button) {
             fetchMembers()
             break
         case "fetchLocationsBtn":
-            removeStateKeysWithPrefix(["etag-"])   // Fetch Locations: reach the driver even for a parked member
+            forceNextDeviceUpdate()
             fetchLocations()
             break
         case "generateViewLinkBtn":
@@ -252,6 +516,12 @@ def appButtonHandler(String button) {
             break
         case "checkTokenBtn":
             checkToken()
+            break
+        case "refreshPlacesBtn":
+            refreshPlacesFromV6()
+            break
+        case "placeAlertTestBtn":
+            sendTestPlaceAlert()
             break
         case "forceUpdateBtn":
             forceMemberUpdate(settings.forceUpdateMember)
@@ -268,8 +538,8 @@ private void generateViewLink() {
             createAccessToken()
         }
     } catch (e) {
-        log.error("generateViewLink: failed to create access token — in Apps Code, open the ⋮ menu (top-right) and enable OAuth first: ${e}")
-        state.message = "In Apps Code, open the ⋮ menu (top-right of the editor) and enable OAuth, then try again."
+        log.error("generateViewLink: failed to create access token \u2014 in Apps Code, open the \u22ee menu (top-right) and enable OAuth first: ${e}")
+        state.message = "In Apps Code, open the \u22ee menu (top-right of the editor) and enable OAuth, then try again."
     }
 }
 
@@ -286,7 +556,7 @@ def showMessage(text) {
 // ---- Token check ------------------------------------------------------------
 
 private void checkToken() {
-    state.tokenStatusPending = true   // tell mainPage() to display the result on re-render
+    state.tokenStatusPending = true   // tell the page to display the result on re-render
     def params = life360Params("/users/me")
     def cookies = state["cookies"]
     if (cookies) params["headers"]["Cookie"] = cookies
@@ -299,12 +569,12 @@ private void checkToken() {
             if (status == 200) {
                 def user = response.data
                 String name = user?.firstName ?: "unknown"
-                log.info("checkToken: valid — id:${user?.id} name:${user?.firstName} ${user?.lastName} email:${user?.loginEmail}")
+                log.info("checkToken: valid \u2014 id:${user?.id} name:${user?.firstName} ${user?.lastName} email:${user?.loginEmail}")
                 captureUnitOfMeasure(user)
                 state.tokenStatus = "<span style='color:#080'>&#10003; Hi ${name}! Your token is valid.</span>"
             } else if (status == 401 || status == 403) {
-                log.error("checkToken: AUTH FAILURE (${status}) — token is likely expired or revoked")
-                state.tokenStatus = "<span style='color:#a00'>&#10007; Auth failed (${status}) — token appears expired or revoked.</span>"
+                log.error("checkToken: AUTH FAILURE (${status}) \u2014 token is likely expired or revoked")
+                state.tokenStatus = "<span style='color:#a00'>&#10007; Auth failed (${status}) \u2014 token appears expired or revoked.</span>"
             } else {
                 log.error("checkToken: unexpected status:${status}")
                 state.tokenStatus = "<span style='color:#a00'>&#10007; Unexpected response (${status}) checking token.</span>"
@@ -312,7 +582,7 @@ private void checkToken() {
         }
     } catch (e) {
         log.error("checkToken: error: ${e.message}")
-        state.tokenStatus = "<span style='color:#a00'>&#10007; Network error checking token — ${e.message}</span>"
+        state.tokenStatus = "<span style='color:#a00'>&#10007; Network error checking token \u2014 ${e.message}</span>"
     }
 }
 
@@ -400,7 +670,7 @@ private void forceMemberUpdate(String memberId) {
     if (cookies) params["headers"]["Cookie"] = cookies
 
     state.forceUpdateStatusPending = true
-    state.forceUpdateStatus = "<span style='color:#888'>Sending…</span>"
+    state.forceUpdateStatus = "<span style='color:#888'>Sending\u2026</span>"
     asynchttpPost("handleForceUpdateResponse", params, [memberId: memberId])
     log.info("forceMemberUpdate: sent for member:${memberName}")
 }
@@ -412,7 +682,7 @@ def handleForceUpdateResponse(response, Map data) {
 
     if (!status) {
         String errMsg = response.getErrorMessage() ?: "(no details)"
-        log.error("forceMemberUpdate: network failure for ${memberName} — ${errMsg}")
+        log.error("forceMemberUpdate: network failure for ${memberName} \u2014 ${errMsg}")
         state.forceUpdateStatus = "<span style='color:#a00'>&#10007; Network error: ${errMsg}</span>"
         return
     }
@@ -432,18 +702,18 @@ def handleForceUpdateResponse(response, Map data) {
         String isPollable = result?.isPollable
         if (getLogRawPayload()) log.trace("forceMemberUpdate: 200 ${result}")
         log.info("forceMemberUpdate: SUCCESS member:${memberName} requestId:${requestId} isPollable:${isPollable}")
-        state.forceUpdateStatus = "<span style='color:#080'>&#10003; Sent to ${memberName} — fresh location in ~5s</span>"
+        state.forceUpdateStatus = "<span style='color:#080'>&#10003; Sent to ${memberName} \u2014 fresh location in ~5s</span>"
         runIn(FORCE_UPDATE_FETCH_DELAY_SECS, "fetchLocations")
     } else if (status == 401 || status == 403) {
-        log.error("forceMemberUpdate: AUTH (${status}) member:${memberName} — token may be expired or revoked")
-        state.forceUpdateStatus = "<span style='color:#a00'>&#10007; Auth failed (${status}) — re-paste access token</span>"
+        log.error("forceMemberUpdate: AUTH (${status}) member:${memberName} \u2014 token may be expired or revoked")
+        state.forceUpdateStatus = "<span style='color:#a00'>&#10007; Auth failed (${status}) \u2014 re-paste access token</span>"
     } else {
         String errMsg = response.getErrorMessage() ?: "(no details)"
         String errBody = null
         try { errBody = response.data?.toString() } catch (ignored) {}
-        log.error("forceMemberUpdate: FAILED status:${status} member:${memberName} — ${errMsg}")
+        log.error("forceMemberUpdate: FAILED status:${status} member:${memberName} \u2014 ${errMsg}")
         log.error("forceMemberUpdate: response body: ${errBody ?: '(empty)'}")
-        state.forceUpdateStatus = "<span style='color:#a00'>&#10007; Failed (${status}) — check logs for details</span>"
+        state.forceUpdateStatus = "<span style='color:#a00'>&#10007; Failed (${status}) \u2014 check logs for details</span>"
     }
 }
 
@@ -459,12 +729,12 @@ def fetchCircles() {
                 if (getLogRawPayload()) log.trace("fetchCircles: ${response.status} ${response.data}")
                 if (response.status == 200) {
                     state.circles = response.data.circles?.collect { [id: it.id, name: it.name] }
-                    if (!state.circles) log.warn("fetchCircles: 0 circles returned — check that your account belongs to a circle")
+                    if (!state.circles) log.warn("fetchCircles: 0 circles returned \u2014 check that your account belongs to a circle")
                     if (logEnable) log.debug("fetchCircles: ${state.circles?.size() ?: 0} circles: ${state.circles?.collect { showNamesInLogs() ? it.name : it.id }}")
                     state.message = null
                 } else if (response.status == 401 || response.status == 403) {
-                    log.error("fetchCircles: AUTH (${response.status}) — token may be expired or revoked")
-                    state.message = "fetchCircles: AUTH error (${response.status}) — re-paste access token"
+                    log.error("fetchCircles: AUTH (${response.status}) \u2014 token may be expired or revoked")
+                    state.message = "fetchCircles: AUTH error (${response.status}) \u2014 re-paste access token"
                 } else {
                     log.error("fetchCircles: bad response:${response.status}, ${response.data}")
                     state.message = "fetchCircles: bad response:${response.status}, ${response.data}"
@@ -490,14 +760,14 @@ def fetchPlaces() {
                 if (getLogRawPayload()) log.trace("fetchPlaces: ${response.status} ${response.data}")
                 if (response.status == 200) {
                     state.places = response.data.places?.collect { [id: it.id, name: it.name, latitude: it.latitude, longitude: it.longitude, radius: it.radius] }
-                    removeStateKeysWithPrefix(["etag-"])   // parked members re-evaluate presence against the refreshed places
-                    if (!state.places) log.warn("fetchPlaces: 0 places returned — check that your Life360 circle has at least one place")
+                    forceNextDeviceUpdate()
+                    if (!state.places) log.warn("fetchPlaces: 0 places returned \u2014 check that your Life360 circle has at least one place")
                     if (logEnable) log.debug("fetchPlaces: ${state.places?.size() ?: 0} places: ${state.places?.collect { showNamesInLogs() ? it.name : it.id }}")
                     state.message = null
                     state.placesEmptyWarned = false  // reset rising-edge flag now that places are loaded
                 } else if (response.status == 401 || response.status == 403) {
-                    log.error("fetchPlaces: AUTH (${response.status}) — token may be expired or revoked")
-                    state.message = "fetchPlaces: AUTH error (${response.status}) — re-paste access token"
+                    log.error("fetchPlaces: AUTH (${response.status}) \u2014 token may be expired or revoked")
+                    state.message = "fetchPlaces: AUTH error (${response.status}) \u2014 re-paste access token"
                 } else {
                     log.error("fetchPlaces: bad response:${response.status}, ${response.data}")
                     state.message = "fetchPlaces: bad response:${response.status}, ${response.data}"
@@ -520,7 +790,9 @@ def fetchMembers(boolean periodic = false) {
     asynchttpGet("handleMembersResponse", params, [periodic: periodic])
 }
 
-def handleMembersResponse(response, data) {
+def handleMembersResponse(response, data) { withTiming("Roster response") { onMembersResponse(response, data) } }
+
+private onMembersResponse(response, data) {
     boolean periodic = (data?.periodic == true)   // routine refreshes only log: they must not touch state.message (location-path banners live there)
     Integer status = response.status
     if (!status) {
@@ -569,11 +841,11 @@ def handleMembersResponse(response, data) {
         // (fetchMemberLocation), so the app and the driver never act on a second, possibly older, location.
         syncChildDevices()
     } else if (status == 401 || status == 403) {
-        log.error("fetchMembers: access denied (${status}) — the token may be expired/revoked, or the circle may no longer be accessible; open Life360+ and re-paste the token (STEP 1) or re-select the circle (STEP 2)")
-        if (!periodic) state.message = "fetchMembers: access denied (${status}) — open Life360+ and re-paste the access token (STEP 1), or re-select the circle (STEP 2) if it was deleted or you left it"
+        log.error("fetchMembers: access denied (${status}) \u2014 the token may be expired/revoked, or the circle may no longer be accessible; open Life360+ and re-paste the token (STEP 1) or re-select the circle (STEP 2)")
+        if (!periodic) state.message = "fetchMembers: access denied (${status}) \u2014 open Life360+ and re-paste the access token (STEP 1), or re-select the circle (STEP 2) if it was deleted or you left it"
     } else if (status == 404) {
-        log.error("fetchMembers: circle not found (404) — all location updates will fail until you open Life360+ and re-select the circle (STEP 2)")
-        if (!periodic) state.message = "fetchMembers: circle not found — open Life360+ and re-select the circle (STEP 2)"
+        log.error("fetchMembers: circle not found (404) \u2014 all location updates will fail until you open Life360+ and re-select the circle (STEP 2)")
+        if (!periodic) state.message = "fetchMembers: circle not found \u2014 open Life360+ and re-select the circle (STEP 2)"
     } else {
         if (periodic) log.warn("fetchMembers: bad response:${status}") else log.error("fetchMembers: bad response:${status}")
         if (!periodic) state.message = "fetchMembers: bad response:${status}"
@@ -583,7 +855,7 @@ def handleMembersResponse(response, data) {
 /**
  * fetch location for every selected member
  */
-boolean fetchLocations() {
+boolean fetchLocations(boolean routine = false) {
     if (isEmpty(circle)) {
         if (logEnable) log.debug("fetchLocations: circle not set")
         return false
@@ -605,16 +877,17 @@ boolean fetchLocations() {
         return false
     }
 
-    // build context once per poll cycle — shared across all member fetches this tick
-    def ctx = buildPlacesContext()
-    ctx.cookies      = state["cookies"]
-    ctx.showNames    = showNamesInLogs()
-    ctx.showMapsLink = (settings.logShowMapsLink != false)
-    ctx.useMiles     = getUnitIsMiles()   // null = not yet known; driver falls back to its local pref
-    ctx.logRawPayload = getLogRawPayload()
-    ctx.logDrivingTransitions = getLogDrivingTransitions()
+    def ctx = buildPollContext()   // shared across all member fetches this tick
 
     settings.users.each { memberId ->
+        // a slow tick skips a member the fast timer polled a moment ago; if it stops, the next slow tick polls them again
+        if (routine) {
+            long agoMs = currentTimeMs - (rtGet("lastFetch-${memberId}") ?: 0L)
+            if (agoMs < dynamicPollFreqSecs() * 2000L) {
+                if (logEnable) log.debug("fetchLocations: member:${memberDisplayName(memberId)}: fast timer polled ${(long)(agoMs / 1000L)}s ago, skipping slow-tick poll")
+                return
+            }
+        }
         fetchMemberLocation(memberId, ctx)
     }
 
@@ -623,7 +896,7 @@ boolean fetchLocations() {
 
 def fetchMemberLocation(memberId, Map ctx = null) {
     long startMs = new Date().getTime()
-    // honor a server-driven rate-limit window (429) here too: the 20-second fast chain calls this directly and would
+    // honor a server-driven rate-limit window (429) here too: the fast timer calls this directly and would
     // otherwise keep requesting, and keep extending the window, while Life360 is already refusing us
     if (state.rateLimitedUntilMs && startMs < state.rateLimitedUntilMs) {
         if (logEnable) log.debug("fetchMemberLocation: member:${memberDisplayName(memberId)}: rate-limited for ${(long)((state.rateLimitedUntilMs - startMs) / 1000L)}s, skipping")
@@ -652,7 +925,7 @@ def fetchMemberLocation(memberId, Map ctx = null) {
     def tag = state["etag-${memberId}"]
     if (tag) params["headers"]["If-None-Match"] = tag
 
-    asynchttpGet("handleMemberLocationResponse", params, [memberId: memberId, ctx: ctx, etagSent: tag])
+    asynchttpGet("handleMemberLocationResponse", params, [memberId: memberId, ctx: ctx, etagSent: tag, sentMs: startMs])
 }
 
 Long rtGet(String name) { return RUNTIME[rtKey(name)] as Long }
@@ -663,7 +936,11 @@ void rtSet(String name, Long value) {
 
 String rtKey(String name) { return "${app.id}-${name}".toString() }
 
-def handleMemberLocationResponse(response, Map data) {
+def handleMemberLocationResponse(response, Map data) { withTiming("Location response") { onLocationResponse(response, data) } }
+
+private onLocationResponse(response, Map data) {
+    long tReply = new Date().getTime()
+    if (data?.sentMs) timed("Life360 wait (not hub time)", data.sentMs as long)
     String memberId = data.memberId
     Map ctx = data.ctx
 
@@ -684,11 +961,12 @@ def handleMemberLocationResponse(response, Map data) {
     if (status == 200) {
         // Life360 no longer answers If-None-Match with a 304: it returns a full 200 carrying the same etag. An unchanged etag
         // means no new fix, so skip the JSON parse and the driver call. A member Life360 still calls in transit whose etag has
-        // not changed for STALE_ETAG_SECS gets one driver call carrying staleSecs, so the driver reports isMoving false.
-        // Done, refresh and Fetch Locations drop the stored etags, so the next poll reaches the driver (settings, new attributes).
+        // not changed for STALE_ETAG_SECS gets one driver call carrying staleSecs only with Early Parked Detection on for that member; the driver then shows inTransit false.
         def eTag = response.headers?.find { it.key?.equalsIgnoreCase("l360-etag") }?.value
         def prevTag = state["etag-${memberId}"]
         boolean unchanged = (eTag && (eTag == data.etagSent || eTag == prevTag))   // sent tag too: an older response arriving after a newer one must not roll the etag back
+        Long forcedAt = rtGet("forceUpdate-${memberId}")
+        boolean forced = forcedAt != null && ((data.sentMs ?: 0L) as long) >= forcedAt   // only a request sent after the force
         long nowMs = new Date().getTime()
         if (!eTag && nowMs - (rtGet("noEtagWarnMs") ?: 0L) > MEMBERS_REFRESH_SECS * 1000L) {   // at most one warning per roster-refresh interval, for the whole app
             rtSet("noEtagWarnMs", nowMs)
@@ -697,18 +975,18 @@ def handleMemberLocationResponse(response, Map data) {
         String changedKey = "etagChangedMs-${memberId}"
         Long changedAt = rtGet(changedKey)
         if (!unchanged || changedAt == null) { changedAt = nowMs; rtSet(changedKey, nowMs) }
-        if (unchanged) {
+        if (unchanged && !forced) {
             boolean moving = isMemberInTransit(memberId)
             long staleSecs = (long)((nowMs - changedAt) / 1000L)
-            if (!moving || staleSecs < STALE_ETAG_SECS) {
+            if (moving && staleSecs >= STALE_ETAG_SECS) rtSet(changedKey, nowMs)   // one Early Parked Detection check per window
+            if (!moving || staleSecs < STALE_ETAG_SECS || !parkedClampOn(memberId)) {
                 if (logEnable) log.debug("fetchMemberLocation: SUCCESS (200, etag unchanged -> treated as 304), member:${memberName}")
-                if (state.watchdogWarned) log.info("WATCHDOG: cleared — Life360 fetch succeeded again (unchanged)")
+                if (state.watchdogWarned) log.info("WATCHDOG: cleared \u2014 Life360 fetch succeeded again (unchanged)")
                 markFetchSuccess(memberId)
-                if (moving) ensureFastChain(memberId)   // the skipped call would have re-seeded a lost chain
+                timed("Reply: unchanged", tReply)
                 return
             }
             ctx = (ctx ?: [:]) + [staleSecs: staleSecs]   // copy: ctx is shared by every member this tick
-            rtSet(changedKey, nowMs)   // if the driver ignores staleSecs (Minimum Transit Speed set) this repeats once per window, not every poll
         }
         def memberObj
         try {
@@ -725,12 +1003,19 @@ def handleMemberLocationResponse(response, Map data) {
         if (locTs != null) rtSet(locTsKey, locTs)
         if (ctx?.logRawPayload ?: getLogRawPayload()) log.trace("fetchMemberLocation: 200 member:${memberName} ${memberObj}")
         notifyChildDevice(memberId, memberObj, ctx)
-        if (state.watchdogWarned) log.info("WATCHDOG: cleared — Life360 fetch succeeded again")
+        try {
+            withTiming("Place alerts") { checkPlaceAlerts(memberId, memberObj) }
+        } catch (e) {
+            log.error("checkPlaceAlerts: member:${memberName}: ${e}")
+        }
+        if (forced) rtSet("forceUpdate-${memberId}", null)
+        timed("Reply: changed", tReply)
+        if (state.watchdogWarned) log.info("WATCHDOG: cleared \u2014 Life360 fetch succeeded again")
         markFetchSuccess(memberId)
         if (eTag && !unchanged) state["etag-${memberId}"] = eTag
 
     } else if (status == 304) {
-        if (state.watchdogWarned) log.info("WATCHDOG: cleared — Life360 fetch succeeded again (304)")
+        if (state.watchdogWarned) log.info("WATCHDOG: cleared \u2014 Life360 fetch succeeded again (304)")
         markFetchSuccess(memberId)
         if (logEnable) log.debug("fetchMemberLocation: SUCCESS (304), prevInTransit:${isMemberInTransit(memberId)}, member:${memberName}")
 
@@ -742,7 +1027,7 @@ def handleMemberLocationResponse(response, Map data) {
         if (state.failCount >= AUTH_FAIL_THRESHOLD) {
             boolean wasExpired = state.tokenLikelyExpired ?: false
             state.tokenLikelyExpired = true
-            state.message = "⚠ Access token appears expired/revoked (HTTP ${status} x${state.failCount}). Re-paste a fresh token from life360.com → DevTools → Network → token packet."
+            state.message = "\u26a0 Access token appears expired/revoked (HTTP ${status} x${state.failCount}). Re-paste a fresh token from life360.com \u2192 DevTools \u2192 Network \u2192 token packet."
             // Rising edge only: re-arm the slow timer at the 5-min expired rate, THEN send the
             // one-shot device alert. notifyTokenExpired() must come after scheduleSlowTimer() —
             // the latter's unschedule() would otherwise cancel the reminder job notify arms.
@@ -754,16 +1039,16 @@ def handleMemberLocationResponse(response, Map data) {
     } else if (status == 429) {
         Integer retryAfter = null
         try { retryAfter = response.headers?.find { it.key?.equalsIgnoreCase("Retry-After") }?.value?.toInteger() } catch (ignored) {}
-        Integer delaySecs = (retryAfter ?: RATE_LIMIT_FALLBACK_SECS) + RATE_LIMIT_BUFFER_SECS
+        Integer delaySecs = Math.min(retryAfter ?: RATE_LIMIT_FALLBACK_SECS, RATE_LIMIT_MAX_SECS) + RATE_LIMIT_BUFFER_SECS
         state.rateLimitedUntilMs = Math.max((state.rateLimitedUntilMs ?: 0L) as long, new Date().getTime() + (delaySecs * 1000L))
         log.warn("fetchMemberLocation: RATE_LIMIT (429); backing off ${delaySecs}s")
-        state.message = "Rate limited (429) — backing off ${delaySecs}s, will retry automatically"
+        state.message = "Rate limited (429) \u2014 backing off ${delaySecs}s, will retry automatically"
 
     } else if (isTransientStatus(status)) {
         long delaySecs = applyTransientBackoff(memberId)
         int count = state["transientCount-${memberId}"] as int
         log.warn("fetchMemberLocation: TRANSIENT (${status}) x${count} for member:${memberName}; backing off ${delaySecs}s")
-        state.message = "Transient error (${status}) x${count} for member:${memberName} — backing off ${delaySecs}s, will retry automatically"
+        state.message = "Transient error (${status}) x${count} for member:${memberName} \u2014 backing off ${delaySecs}s, will retry automatically"
 
     } else {
         log.error("fetchMemberLocation: unexpected response:${status} for member:${memberName}")
@@ -837,7 +1122,7 @@ String handleException(String tag, Exception e) {
         if (state.failCount >= AUTH_FAIL_THRESHOLD) {
             boolean wasExpired = state.tokenLikelyExpired ?: false
             state.tokenLikelyExpired = true
-            state.message = "⚠ Access token appears expired/revoked (HTTP ${status} x${state.failCount}). Re-paste a fresh token from life360.com → DevTools → Network → token packet."
+            state.message = "\u26a0 Access token appears expired/revoked (HTTP ${status} x${state.failCount}). Re-paste a fresh token from life360.com \u2192 DevTools \u2192 Network \u2192 token packet."
             // Rising edge only: re-arm the slow timer at the 5-min expired rate, THEN send the
             // one-shot device alert. notifyTokenExpired() must come after scheduleSlowTimer() —
             // the latter's unschedule() would otherwise cancel the reminder job notify arms.
@@ -849,15 +1134,15 @@ String handleException(String tag, Exception e) {
     }
     if (status == 429) {
         Integer retryAfter = readRetryAfterSecs(e)
-        Integer delaySecs = (retryAfter ?: RATE_LIMIT_FALLBACK_SECS) + RATE_LIMIT_BUFFER_SECS
+        Integer delaySecs = Math.min(retryAfter ?: RATE_LIMIT_FALLBACK_SECS, RATE_LIMIT_MAX_SECS) + RATE_LIMIT_BUFFER_SECS
         state.rateLimitedUntilMs = Math.max((state.rateLimitedUntilMs ?: 0L) as long, new Date().getTime() + (delaySecs * 1000L))
         log.warn("${tag}: RATE_LIMIT (429); backing off ${delaySecs}s")
-        state.message = "Rate limited (429) — backing off ${delaySecs}s, will retry automatically"
+        state.message = "Rate limited (429) \u2014 backing off ${delaySecs}s, will retry automatically"
         return "RATE_LIMIT"
     }
     if (isTransientStatus(status)) {
         log.warn("${tag}: TRANSIENT (${status}); will retry next tick")
-        state.message = "Transient error (${status}) — will retry automatically"
+        state.message = "Transient error (${status}) \u2014 will retry automatically"
         return "TRANSIENT"
     }
     def err = null
@@ -870,7 +1155,7 @@ String handleException(String tag, Exception e) {
 private void notifyTokenExpired() {
     if (isEmpty(settings.notifyDevices)) return
     if (settings.notifyTokenExpiry == false) return
-    String msg = "Life360 token expired — re-paste a fresh access token"
+    String msg = "Life360 token expired \u2014 re-paste a fresh access token"
     settings.notifyDevices.each { dev ->
         try {
             dev.deviceNotification(msg)
@@ -894,7 +1179,7 @@ def sendTokenExpiryReminder() {
     if (!state.tokenLikelyExpired) return          // token refreshed, stop chain
     if (settings.notifyTokenExpiry == false) return // master toggle off
     if (isEmpty(settings.notifyDevices)) return
-    String msg = "Life360 token still expired — re-paste a fresh access token"
+    String msg = "Life360 token still expired \u2014 re-paste a fresh access token"
     settings.notifyDevices.each { dev ->
         try {
             dev.deviceNotification(msg)
@@ -917,7 +1202,7 @@ private Integer readRetryAfterSecs(Exception e) {
 }
 
 private Map life360Params(String path, int version = 3) {
-    String base = (version == 4) ? LIFE360_BASE_URL_V4 : LIFE360_BASE_URL_V3
+    String base = (version == 6) ? LIFE360_BASE_URL_V6 : (version == 4) ? LIFE360_BASE_URL_V4 : LIFE360_BASE_URL_V3
     return [
         uri    : "${base}${path}",
         headers: getHttpHeaders(),
@@ -952,8 +1237,15 @@ Map getHttpHeaders() {
 // ----------------------------------------------------------------------------
 // Utility functions
 // ----------------------------------------------------------------------------
+/**
+ * Section header bar. Hubitat puts the header in a full-width cell with an 8px side margin, while
+ * half-width inputs (width: 6) get none, so they start 8px further left than the header.
+ * The negative margin pulls the header out to the card's edge, and the style rule gives half-width
+ * cells the same 8px margin, so every input sits indented under its header.
+ */
 static String header(text) {
-    return "<div style='color:#ffffff;font-weight: bold;background-color:#8652ff;padding-top: 10px;padding-bottom: 10px;border: 1px solid #000000;box-shadow: 2px 3px #8B8F8F;border-radius: 10px'><image style='padding: 0px 10px 0px 10px;' src=https://raw.githubusercontent.com/jpage4500/hubitat-drivers/master/life360/images/logo-white.png width='50'> ${text}</div>"
+    return "<style>.form .mdl-grid > .mdl-cell--6-col{margin-left:8px !important}</style>" +
+        "<div style='margin:0 -16px;color:#ffffff;font-weight: bold;background-color:#8652ff;padding-top: 10px;padding-bottom: 10px;border: 1px solid #000000;box-shadow: 2px 3px #8B8F8F;border-radius: 10px'><image style='padding: 0px 10px 0px 10px;' src=https://raw.githubusercontent.com/jpage4500/hubitat-drivers/master/life360/images/logo-white.png width='50'> ${text}</div>"
 }
 
 static boolean isEmpty(text) {
@@ -1018,17 +1310,18 @@ def updated() {
     // user clicked Done — assume any pasted token is fresh; let polling resume
     state.tokenLikelyExpired = false
     state.failCount = 0
-    state.rateLimitedUntilMs = null
+    state.rateLimitedUntilMs = null   // Done clears a rate-limit pause
     state.message = null
     unschedule("sendTokenExpiryReminder")  // clear any pending repeat reminder
     state.tokenStatus = null        // clear so a freshly-pasted token doesn't show stale status
-    resetWatchdog()                 // restart the clock so the pre-fix gap can't trigger a stale WATCHDOG warning
-    removeStateKeysWithPrefix(["etag-"])   // the next poll reaches the driver, so changed settings take effect
+    resetWatchdog()                 // re-arm the WATCHDOG warning and clear its banner
+    forceNextDeviceUpdate()
     if (!isEmpty(circle) && !isEmpty(access_token)) {   // Done = refresh the roster now, don't wait out the floor
         rtSet("lastMembersPollMs", new Date().getTime())
         fetchMembers()
     }
     removeObsoleteStateKeys()
+    if (!settings.placeAlertsEnabled) clearPlaceAlertState()
     syncChildDevices()
     refreshUserSettings()           // refresh the account's units preference (settings.unitOfMeasure)
     scheduleSlowTimer()
@@ -1036,11 +1329,10 @@ def updated() {
 
 def initialize(evt) {
     log.info("initialize: ${evt.device} ${evt.value} ${evt.name}")
-    clearSessionCache()             // drop session caches (etags, cookies, backoff) left over from before the restart
+    clearSessionCache()             // drop session caches (cookies, backoff) left over from before the restart
     removeObsoleteStateKeys()
-    state.rateLimitedUntilMs = null // rate limit windows don't survive a reboot
     rtSet("lastMembersPollMs", null)  // refresh the roster on the first tick after reboot
-    resetWatchdog()                   // a hub that was down longer than the threshold must not warn on its first tick
+    resetWatchdog()                   // re-arm the WATCHDOG warning and clear its banner
     syncChildDevices()
     refreshUserSettings()
     scheduleSlowTimer()
@@ -1048,22 +1340,27 @@ def initialize(evt) {
 
 private void removeObsoleteStateKeys() {
     ["placesJson", "cachedHome", "scheduledBaseSecs", "pollIntervalSecs",
-     "dynamicPollingActive", "memberInTransit", "lastCirclesFetchMs", "lastCirclesPollMs", "memberCount"].each { state.remove(it) }
-    removeStateKeysWithPrefix(["inflight-"])  // in-flight markers written to state by earlier versions
+     "dynamicPollingActive", "memberInTransit", "lastCirclesFetchMs", "lastCirclesPollMs", "memberCount", "placeLeavePending"].each { state.remove(it) }
+    removeStateKeysWithPrefix(["inflight-", "fastChain-"])  // in-flight and per-member fast-chain markers from earlier versions
+    List<String> obsoleteAttributes = ["isMoving"]   // device attributes removed in later versions
+    getChildDevices()?.each { dev ->
+        try { dev.removeObsoleteAttributes(obsoleteAttributes) } catch (e) { log.warn("removeObsoleteStateKeys: ${dev.displayName} could not clear old attributes: ${e}") }
+    }
 }
 
 
 def uninstalled() {
     log.info("uninstalled")
     RUNTIME.keySet().findAll { it.startsWith("${app.id}-") }.each { RUNTIME.remove(it) }
+    clearTiming()
     removeChildDevices(getChildDevices())
 }
 
 /**
- * can be called by child device to force update location
+ * called by a child device's Refresh (and its preference save): fetch now and update every device
  */
 def refresh() {
-    removeStateKeysWithPrefix(["etag-"])   // the next poll must reach the driver even for a parked member
+    forceNextDeviceUpdate()
     fetchLocations()
 }
 
@@ -1071,19 +1368,18 @@ def refresh() {
  * Arm the SLOW timer — the steady-state poll that fetches every selected member, refreshes
  * the roster/heartbeat, and runs the watchdog. Fires at the user's Default Refresh Rate
  * (settings.pollFreq), or every 5 min while the token is flagged expired (probe-only).
- * Members in motion are additionally polled by per-member runIn chains (see ensureFastChain).
+ * Members in motion are additionally polled by one shared fast timer (see ensureFastTimer).
  */
 def scheduleSlowTimer() {
-    // Full clean rebuild. No-arg unschedule() clears EVERY job — slow timer, all fast-poll
-    // chains, any legacy timer. Those chains can't survive this, so drop every fastChain- marker
-    // (not just current users — unschedule killed them all); the next slow tick re-seeds movers.
+    // Full clean rebuild: no-arg unschedule() clears every job, including the fast timer; the next slow tick restarts it for movers.
     unschedule()
-    removeStateKeysWithPrefix(["fastChain-"])
+    rtSet("fastTimerOn", null)
 
     // Re-arm the repeat reminder JOB if the token is flagged expired — unschedule() above killed
     // it. Only re-arms the timer; it does NOT re-send device alerts, so a reboot/refresh while
     // expired stays silent. The one-shot alert is fired by the auth-failure rising edge instead.
     if (state.tokenLikelyExpired) scheduleTokenExpiryReminder()
+    schedulePlaceFlush()   // re-arm held Place Alerts, also killed by unschedule()
 
     int baseSecs = state.tokenLikelyExpired ? TOKEN_EXPIRED_POLL_SECS : pollFreqSecs()
 
@@ -1095,88 +1391,141 @@ def scheduleSlowTimer() {
 
     log.info("scheduleSlowTimer: baseSecs:${baseSecs}, pollFreq:${settings.pollFreq}, dynamicPolling:${settings.dynamicPolling}, dynamicPollFreq:${settings.dynamicPollFreq}")
 
-    if (baseSecs < SECS_PER_MIN) {
-        schedule("0/${baseSecs} * * * * ? *", handleSlowTimer)
-    } else {
-        schedule("0 */${(baseSecs / SECS_PER_MIN).toInteger()} * * * ? *", handleSlowTimer)
+    schedule(cronForSecs(baseSecs), handleSlowTimer)
+}
+
+// runs c and adds its time to the Timing Stats under name
+private withTiming(String name, Closure c) {
+    long t0 = new Date().getTime()
+    try { return c() } finally { timed(name, t0) }
+}
+
+// approximate: two runs finishing at the same instant can drop one count
+private void timed(String name, long startMs) {
+    if (settings.timingStats != true) return
+    long ms = new Date().getTime() - startMs
+    String key = rtKey(name)
+    TIMING[key] = mergeTiming(TIMING[key] as List, [1L, ms, ms])
+    if (rtGet("timingSinceMs") == null) {   // first sample of a new window: drop driver rows left by in-flight replies
+        clearDriverTiming()
+        rtSet("timingSinceMs", new Date().getTime())
     }
+}
+
+// [runs, totalMs, maxMs] + [runs, totalMs, maxMs]
+private static List mergeTiming(List a, List b) {
+    if (a == null) return b
+    return [(a[0] as long) + (b[0] as long), (a[1] as long) + (b[1] as long), Math.max(a[2] as long, b[2] as long)]
+}
+
+private void clearDriverTiming() {
+    getChildDevices()?.each { dev -> try { dev.clearTimingStats() } catch (ignored) {} }
+}
+
+private void clearTiming() {
+    TIMING.keySet().findAll { it.startsWith(rtKey("")) }.each { TIMING.remove(it) }
+    rtSet("timingSinceMs", null)
+    clearDriverTiming()
+}
+
+private String timingTable() {
+    String prefix = rtKey("")
+    Map agg = [:]
+    TIMING.findAll { k, v -> k.startsWith(prefix) }.each { k, v -> agg[k.substring(prefix.length())] = v }
+    getChildDevices()?.each { dev ->   // driver rows, summed over every member device
+        try { dev.timingSnapshot()?.each { n, v -> agg[n] = mergeTiming(agg[n] as List, v as List) } } catch (ignored) {}
+    }
+    def rows = agg.collect { n, v -> [name: n, runs: v[0] as long, total: v[1] as long, max: v[2] as long] }
+        .sort { a, b -> (a.name.startsWith("Life360 wait") <=> b.name.startsWith("Life360 wait")) ?: (b.total <=> a.total) }
+    if (!rows) return "<small style='color:#666'>No timings yet: they appear after the next poll.</small>"
+    Long since = rtGet("timingSinceMs")
+    String html = "<small style='color:#666'>Since ${since ? new Date(since).format('MMM d HH:mm', location.timeZone) : '?'}. Reply rows and Device update run inside Location response; Driver rows run inside Device update.</small><table style='font-size:12px'><tr><th align=left>Function</th><th>Runs</th><th>Total s</th><th>Avg ms</th><th>Max ms</th></tr>"
+    rows.each { html += "<tr><td>${it.name}</td><td align=right>${it.runs}</td><td align=right>${sprintf('%.1f', it.total / 1000.0)}</td><td align=right>${it.runs ? (long)(it.total / it.runs) : 0}</td><td align=right>${it.max}</td></tr>" }
+    return html + "</table>"
 }
 
 // poll-rate accessors — single source of truth for the UI defaults so the fallback can't drift
 private int pollFreqSecs()        { return (settings.pollFreq ?: "60").toInteger() }
 private int dynamicPollFreqSecs() { return (settings.dynamicPollFreq ?: "20").toInteger() }
 
+// next poll of each member reaches its device even if unchanged
+private void forceNextDeviceUpdate() {
+    long nowMs = new Date().getTime()
+    settings.users?.each { rtSet("forceUpdate-${it}", nowMs) }
+}
+
+// Early Parked Detection for a member, decided by the device (its override, else this app's setting)
+private boolean parkedClampOn(memberId) {
+    try { return getChildDevice("${app.id}.${memberId}")?.earlyParkedOn([parkedClamp: settings.parkedClamp == true]) == true }
+    catch (e) { log.warn("parkedClampOn: could not ask the device about Early Parked Detection: ${e}"); return false }
+}
+
 /**
- * Whether the per-member fast-poll chains should run at all: dynamic polling enabled, the
- * dynamic rate actually faster than the default rate, and the token healthy. Member-specific
- * conditions (in-transit, still selected) are checked by the callers on top of this.
+ * Whether the fast timer should run at all: dynamic polling enabled, the dynamic rate actually
+ * faster than the default rate, and the token healthy. The fast tick picks who is in transit.
  */
 private boolean fastPollEligible() {
     int dyn = dynamicPollFreqSecs()
     return (settings.dynamicPolling && dyn > 0 && pollFreqSecs() > dyn && !state.tokenLikelyExpired)
 }
 
-/**
- * Start a per-member fast-poll chain if one isn't already running for this member. Called when
- * the slow poll (via notifyChildDevice) sees a member in transit. The fastChain-<id> marker
- * prevents stacking duplicate chains; it's set only AFTER runIn succeeds so a throwing schedule
- * can't strand the marker true (which would block all future chains for that member).
- */
-private void ensureFastChain(String memberId) {
-    if (isEmpty(memberId) || !fastPollEligible()) return
-    if (state["fastChain-${memberId}"]) return   // chain already running for this member
-
+// starts the one recurring fast job if it isn't armed; it polls every member in transit
+private void ensureFastTimer() {
+    if (rtGet("fastTimerOn") != null || !fastPollEligible()) return
     int dyn = dynamicPollFreqSecs()
-    if (logEnable) log.debug("ensureFastChain: member:${memberDisplayName(memberId)}: starting fast chain @ ${dyn}s")
-    runIn(dyn, "fastPollMember", [data: [memberId: memberId], overwrite: false])
-    state["fastChain-${memberId}"] = true
+    if (logEnable) log.debug("ensureFastTimer: fast polling every ${dyn}s")
+    unschedule("handleFastTimer")
+    schedule(cronForSecs(dyn), handleFastTimer)
+    rtSet("fastTimerOn", 1L)
 }
 
-/**
- * Per-member fast-poll chain tick. Fetches one member, then re-arms ONLY while they remain in
- * transit (and dynamic polling stays eligible); otherwise the chain ends and the member rejoins
- * the slow poll. Re-arm happens before the async fetch so a fetch failure can't break the chain.
- */
-def fastPollMember(data) {
-    // memberId round-trips through runIn's serialized data map — coerce to a plain String so the
-    // settings.users.contains() membership check below can't silently fail on a CharSequence type.
-    String memberId = data?.memberId?.toString()
-    if (isEmpty(memberId)) return
-    boolean keepGoing = (fastPollEligible() && isMemberInTransit(memberId)
-        && settings.users?.contains(memberId))
+private void stopFastTimer(String why) {
+    unschedule("handleFastTimer")
+    rtSet("fastTimerOn", null)
+    if (logEnable) log.debug("fastTick: ${why}, fast polling stopped")
+}
 
-    if (keepGoing) {
-        runIn(dynamicPollFreqSecs(), "fastPollMember", [data: [memberId: memberId], overwrite: false])
-    } else {  // chain ends here — member stopped, deselected, or dynamic disabled
-        state.remove("fastChain-${memberId}")
-        if (logEnable) log.debug("fastPollMember: member:${memberDisplayName(memberId)}: chain ended, rejoining slow poll")
+def handleFastTimer() { withTiming("Fast tick") { fastTick() } }
+
+private fastTick() {
+    if (!fastPollEligible()) { stopFastTimer("fast polling not eligible"); return }
+    List movers = settings.users?.findAll { isMemberInTransit(it) }
+    if (!movers) {
+        stopFastTimer("nobody in transit")
+        return
     }
-    def ctx = buildPlacesContext()
-    ctx.cookies      = state["cookies"]
-    ctx.showNames    = showNamesInLogs()
-    ctx.showMapsLink = (settings.logShowMapsLink != false)
-    ctx.useMiles     = getUnitIsMiles()
-    ctx.logRawPayload = getLogRawPayload()
-    ctx.logDrivingTransitions = getLogDrivingTransitions()
-    fetchMemberLocation(memberId, ctx)
+    long nowMs = new Date().getTime()
+    if (state.rateLimitedUntilMs && nowMs < state.rateLimitedUntilMs) return   // 429 window: keep ticking, send nothing
+    def ctx = buildPollContext()
+    movers.each { memberId ->
+        rtSet("lastFetch-${memberId}", nowMs)   // only fast polls count for the slow-tick skip
+        fetchMemberLocation(memberId, ctx)
+    }
 }
+
+// a runIn left pending by a version with per-member chains
+def fastPollMember(data) { if (isMemberInTransit(data?.memberId?.toString())) ensureFastTimer() }
 
 private void resetWatchdog() {
-    state.remove("lastSuccessMs")   // no watchdog until the next success
     if (state.watchdogWarned) state.watchdogWarned = false   // re-arm the rising-edge warning
-    if (state.message?.startsWith("WATCHDOG")) state.message = null   // its banner is stale once the clock restarts
+    rtSet("watchdogResetMs", new Date().getTime())   // the watchdog measures from here or the last success, whichever is later
+    if (state.message?.startsWith("WATCHDOG")) state.message = null   // the next tick re-checks and re-warns if still failing
 }
 
 /**
  * SLOW timer callback — watchdog + roster/heartbeat refresh + full member poll.
  */
-def handleSlowTimer() {
+def handleSlowTimer() { withTiming("Slow tick") { slowTick() } }
+
+private slowTick() {
     // watchdog: if we haven't had a successful fetch in a long time, surface it loudly.
-    // Threshold = max(pollFreq * 10, 10 minutes). state.message is rendered on mainPage,
+    // Threshold = max(pollFreq * 10, 10 minutes). state.message is rendered on mainPage and setupPage,
     // and a log.warn shows up in Hubitat's main log so the user can see something is wrong
     // without needing to rely on the auto_reboot script.
     Long now = new Date().getTime()
     Long lastSuccess = state.lastSuccessMs as Long
+    Long resetMs = rtGet("watchdogResetMs")
+    if (resetMs != null && (lastSuccess == null || resetMs > lastSuccess)) lastSuccess = resetMs
     if (lastSuccess != null && !isEmpty(circle) && !isEmpty(settings.users)) {   // nothing to poll means nothing to watch
         long ageMs = now - lastSuccess
         int pollFreqSec = pollFreqSecs()
@@ -1186,7 +1535,7 @@ def handleSlowTimer() {
             if (!state.watchdogWarned) {
                 long ageMin = (long)(ageMs / 60000L)
                 log.warn("WATCHDOG: no successful Life360 update in ${ageMin} min")
-                state.message = "WATCHDOG: no successful Life360 update in ${ageMin} min — token may be expired or Life360/Cloudflare is blocking; re-paste access token if needed."
+                state.message = "WATCHDOG: no successful Life360 update in ${ageMin} min \u2014 token may be expired or Life360/Cloudflare is blocking; re-paste access token if needed."
                 state.watchdogWarned = true
             }
         }
@@ -1201,7 +1550,11 @@ def handleSlowTimer() {
             && now - lastMembersPollMs >= membersIntervalMs - 5000L) {   // slack: cron jitter must not cost a whole extra tick
         rtSet("lastMembersPollMs", now)
         fetchMembers(true)
+        if (settings.placeAlertsEnabled) refreshPlacesInBackground()   // places added in Life360 show up for Place Alerts
     }
+
+    // held Place Alerts are sent by flushPlaceAlerts; this catches any whose job was replaced by another member's reply
+    sendHeldPlaceAlerts(now - PLACE_FLUSH_LATE_MS)
 
     // when the token is flagged expired, probe /users/me instead of fetching locations —
     // auto-recovers if the service healed (Cloudflare blip, transient outage, etc.)
@@ -1210,7 +1563,8 @@ def handleSlowTimer() {
         return
     }
 
-    if (!fetchLocations()) return
+    if (settings.users?.any { isMemberInTransit(it) }) ensureFastTimer()   // the one re-arm point: after Done, a reboot or a failed fetch
+    if (!fetchLocations(true)) return
 }
 
 /**
@@ -1231,7 +1585,7 @@ def handleTokenProbeResponse(response, data) {
     Integer status = response.status
     if (!status) {
         // network-level failure — stay quiet, try again next tick
-        if (logEnable) log.debug("tokenProbe: network error — ${response.getErrorMessage() ?: "(no details)"}")
+        if (logEnable) log.debug("tokenProbe: network error \u2014 ${response.getErrorMessage() ?: "(no details)"}")
         return
     }
     captureCookiesAsync(response)
@@ -1239,8 +1593,8 @@ def handleTokenProbeResponse(response, data) {
     if (status == 200) {
         // service is back — auto-recover; clear state before the JSON parse so a garbled
         // 200 body doesn't leave the app stuck in slow-poll (a valid 200 means auth is OK)
-        log.info("tokenProbe: 200 OK — token is valid; auto-recovering from expired state")
-        resetWatchdog()   // restart the watchdog clock (see updated())
+        log.info("tokenProbe: 200 OK \u2014 token is valid; auto-recovering from expired state")
+        resetWatchdog()   // re-arm the WATCHDOG warning and clear its banner
         state.tokenLikelyExpired = false
         state.failCount = 0
         state.rateLimitedUntilMs = null
@@ -1253,9 +1607,9 @@ def handleTokenProbeResponse(response, data) {
             log.warn("tokenProbe: could not parse units from response body: ${e.message}")
         }
     } else if (status == 401 || status == 403) {
-        if (logEnable) log.debug("tokenProbe: ${status} — token still expired; waiting for user to re-paste")
+        if (logEnable) log.debug("tokenProbe: ${status} \u2014 token still expired; waiting for user to re-paste")
     } else {
-        log.warn("tokenProbe: unexpected status ${status} — will retry next tick")
+        log.warn("tokenProbe: unexpected status ${status} \u2014 will retry next tick")
     }
 }
 
@@ -1298,13 +1652,14 @@ def createChildDevices() {
         if (!childMap.containsKey(externalId)) {
             def member = state.members.find { it.id == memberId }
             if (member == null) {
-                log.warn("createChildDevices: member ${memberId} not found in state.members — skipping")
+                log.warn("createChildDevices: member ${memberId} not found in state.members \u2014 skipping")
                 return
             }
             def memberName = member.firstName ?: memberId
             log.info "createChildDevices: Creating Life360 Device: ${showNamesInLogs() ? memberName : memberId}"
             try {
                 addChildDevice("jpage4500", "Life360+ Driver", externalId, null, ["name": "Life360 - ${memberName}", isComponent: false])
+                state.remove("etag-${memberId}")   // new device: first poll must reach it
                 log.info "createChildDevices: Child Device Successfully Created"
             }
             catch (e) {
@@ -1330,6 +1685,7 @@ def syncChildDevices() {
         if (!wantedDnis.contains(dni)) {
             log.info "syncChildDevices: removing orphan child: ${child.displayName} (${dni})"
             try {
+                try { child.clearTimingStats() } catch (ignored) {}
                 deleteChildDevice(dni)
                 String memberId = dni.contains('.') ? dni.substring(dni.indexOf('.') + 1) : dni
                 cleanupMemberState(memberId)
@@ -1350,12 +1706,15 @@ private void cleanupMemberState(String memberId) {
     }
     rtSet("etagChangedMs-${memberId}", null)
     rtSet("locTs-${memberId}", null)
+    rtSet("lastFetch-${memberId}", null)
+    rtSet("forceUpdate-${memberId}", null)
+    rtSet("inTransit-${memberId}", null)
 }
 
 /**
  * Remove every state key whose name starts with one of the given prefixes, across all members.
- * Used when a class of per-member keys must be dropped wholesale (e.g. fast-poll chain markers
- * after unschedule(), or session keys after an auth failure).
+ * Used when a class of per-member keys must be dropped wholesale (e.g. session keys after an
+ * auth failure, or keys left by an older version).
  */
 private void removeStateKeysWithPrefix(List<String> prefixes) {
     def toRemove = state.keySet().findAll { k ->
@@ -1374,7 +1733,7 @@ def notifyChildDevice(memberId, memberObj, Map ctx = null) {
     if (isEmpty(settings.place)) return;
     if (isEmpty(state.places)) {
         if (!state.placesEmptyWarned) {
-            log.error("notifyChildDevice: state.places is empty — all location updates blocked; re-open app and press 'Fetch Places'")
+            log.error("notifyChildDevice: state.places is empty \u2014 all location updates blocked; re-open app and press 'Fetch Places'")
             state.placesEmptyWarned = true
         }
         return
@@ -1390,17 +1749,13 @@ def notifyChildDevice(memberId, memberObj, Map ctx = null) {
         def deviceWrapper = getChildDevice("${externalId}")
         if (deviceWrapper != null) {
             // send location and home to device driver
-            boolean inTransit = deviceWrapper.generatePresenceEvent(memberObj, null, home, ctx)  // places arg unused by driver; kept for the frozen app↔driver signature
-            boolean prevInTransit = isMemberInTransit(memberId)
-            boolean transitFlipped = (prevInTransit != inTransit)
-            if (transitFlipped) {
-                if (logEnable) log.debug("notifyChildDevice: ${showNamesInLogs() ? memberObj.firstName : memberId}: state changed: isMoving:${inTransit}")
+            boolean inTransit = withTiming("Device update") { deviceWrapper.generatePresenceEvent(memberObj, null, home, ctx) }  // places arg unused by driver; kept for the frozen app↔driver signature
+            if ((state["inTransit-${memberId}"] == true) != inTransit) {   // compared with state itself, so a lost write is repaired next reply
+                if (logEnable) log.debug("notifyChildDevice: ${showNamesInLogs() ? memberObj.firstName : memberId}: state changed: inTransit:${inTransit}")
                 state["inTransit-${memberId}"] = inTransit
             }
-            // Re-seed even without a transit flip: after a reboot the runIn chain is gone but
-            // inTransit- persists, so this restarts it on the next slow tick. ensureFastChain
-            // no-ops if a chain is already running or dynamic is ineligible.
-            if (inTransit && settings.dynamicPolling) ensureFastChain(memberId)
+            rtSet("inTransit-${memberId}", inTransit ? 1L : 0L)
+            if (inTransit) ensureFastTimer()   // no-op while armed or ineligible
         } else {
             log.error("notifyChildDevice: device not found: ${externalId}")
         }
@@ -1411,6 +1766,391 @@ def notifyChildDevice(memberId, memberObj, Map ctx = null) {
 
 private Map buildPlacesContext() {
     return [home: state.places?.find { it.id == settings.place }]
+}
+
+// per-poll context passed to the driver
+private Map buildPollContext() {
+    Map ctx = buildPlacesContext()
+    ctx.cookies      = state["cookies"]
+    ctx.showNames    = showNamesInLogs()
+    ctx.showMapsLink = (settings.logShowMapsLink != false)
+    ctx.useMiles     = getUnitIsMiles()   // null = not yet known; driver falls back to its local pref
+    ctx.logRawPayload = getLogRawPayload()
+    ctx.logDrivingTransitions = getLogDrivingTransitions()
+    ctx.parkedClamp  = (settings.parkedClamp == true)   // the app's Early Parked Detection default
+    ctx.timingStats  = (settings.timingStats == true)
+    return ctx
+}
+
+// ----------------------------------------------------------------------------
+// Place Alerts
+// ----------------------------------------------------------------------------
+
+/**
+ * Works out which Life360 Places a member is in from a new location fix and sends arrive/leave
+ * notifications for the watched members and places. Called after each changed location reaches the device.
+ *
+ * - Every place is tracked for every member, not only the watched ones, in state "placesIn-<memberId>"
+ *   (placeId -> ms the member entered). Adding a place or member to the watch lists while someone is
+ *   already there therefore sends nothing.
+ * - A member's first fix (no stored state yet) is recorded without alerts.
+ * - Inside = within the place's radius. Leaving needs the radius plus a buffer (25% of the radius, at
+ *   least PLACE_EXIT_BUFFER_M), so GPS jitter at the edge doesn't flip in and out. A fix less accurate
+ *   than the place's radius (or PLACE_MIN_ACCURACY_M) can't decide, so the previous answer stands.
+ * - A place missing from state.places keeps its last answer (see below), so it never alerts.
+ * - An arrive waits placeAlertShortStop minutes and a leave placeAlertShortTrip minutes in state
+ *   "placePending-<memberId>"; the opposite move in that time cancels both alerts.
+ */
+private void checkPlaceAlerts(String memberId, memberObj) {
+    if (!settings.placeAlertsEnabled || isEmpty(state.places)) return
+    def loc = memberObj?.location
+    Double lat = parseDouble(loc?.latitude)
+    Double lng = parseDouble(loc?.longitude)
+    if (lat == null || lng == null) return
+    double accuracy = parseDouble(loc?.accuracy) ?: 0d
+    long nowMs = now()
+
+    String key = "placesIn-${memberId}"
+    Map prev = state[key] as Map
+    Map current = [:]
+    state.places.each { p ->
+        Double radius = parseDouble(p.radius)
+        Double pLat = parseDouble(p.latitude)
+        Double pLng = parseDouble(p.longitude)
+        if (radius == null || pLat == null || pLng == null) return
+        String placeId = p.id.toString()
+        boolean wasIn = prev?.containsKey(placeId)
+        if (accuracy > Math.max(radius, PLACE_MIN_ACCURACY_M)) {   // too rough to decide: keep the previous answer
+            if (wasIn) current[placeId] = prev[placeId]
+            return
+        }
+        double limit = wasIn ? radius + Math.max(PLACE_EXIT_BUFFER_M, radius * 0.25d) : radius
+        if (distanceMeters(lat, lng, pLat, pLng) <= limit) current[placeId] = wasIn ? prev[placeId] : nowMs
+    }
+    // A place missing from the list right now (Setup's v3 Fetch Places leaves out newer places until the next
+    // v6 refresh, or it was deleted in Life360) keeps its last answer, so it can't send a leave now or a
+    // false arrive when it comes back.
+    Set known = state.places.collect { it.id.toString() } as Set
+    prev?.each { k, v -> if (!known.contains(k.toString())) current[k.toString()] = v }
+    if (prev == current) return
+    state[key] = current
+    if (prev == null) return   // first fix for this member: learn where they are without alerting
+
+    if (!(settings.placeAlertMembers ?: []).contains(memberId)) return
+    List watched = settings.placeAlertPlaces ?: []
+    (current.keySet() - prev.keySet()).findAll { watched.contains(it) }.each { placeArrived(memberId, it.toString(), nowMs) }
+    (prev.keySet() - current.keySet()).findAll { watched.contains(it) }.each { placeLeft(memberId, it.toString(), nowMs) }
+}
+
+private void placeArrived(String memberId, String placeId, long atMs) {
+    changePlace(memberId, placeId, true, atMs, settings.placeAlertShortStop)
+}
+
+private void placeLeft(String memberId, String placeId, long atMs) {
+    changePlace(memberId, placeId, false, atMs, settings.placeAlertShortTrip)
+}
+
+/**
+ * Holds an arrive or leave alert for its Ignore Short Stops / Ignore Short Trips time. If the opposite alert for
+ * this place is still being held, the member only drove past or stepped out, so neither is sent. An alert is
+ * held even when its kind is turned off, so that a drive past also skips the leave alert, and a quick
+ * return the arrive alert.
+ */
+private void changePlace(String memberId, String placeId, boolean arrived, long atMs, waitSetting) {
+    Map pending = placePending(memberId)
+    Map held = pending[placeId] as Map
+    if (held && (held.arrived == true) == arrived) return   // same move seen twice (a lost state write): already held
+    if (held) {
+        pending.remove(placeId)
+        savePlacePending(memberId, pending)
+        if (logEnable) log.debug("Place Alerts: ${memberDisplayName(memberId)} ${arrived ? 'came back to' : 'only passed through'} ${placeLogName(placeId)}; no alerts")
+        return
+    }
+    long waitMs = placeWaitMs(memberId, waitSetting)
+    if (waitMs <= 0L) {
+        if (placeAlertWanted(memberId, placeId, arrived)) sendPlaceAlert(memberId, placeId, arrived, atMs)
+        return
+    }
+    pending[placeId] = [arrived: arrived, due: atMs + waitMs, at: atMs]
+    savePlacePending(memberId, pending)
+    schedulePlaceFlush()
+}
+
+/**
+ * How long to hold an alert: the setting, but always past this member's next poll. A shorter wait would end
+ * before the app could see that the member had already left or come back.
+ */
+private long placeWaitMs(String memberId, waitSetting) {
+    long waitSecs = (waitSetting ?: "2").toInteger() * 60L
+    if (waitSecs <= 0L) return 0L
+    int pollSecs = (isMemberInTransit(memberId) && fastPollEligible()) ? dynamicPollFreqSecs() : pollFreqSecs()
+    if (pollSecs > 0) waitSecs = Math.max(waitSecs, (long) (pollSecs + PLACE_POLL_SLACK_SECS))
+    return waitSecs * 1000L
+}
+
+/** Whether the settings ask for this alert. The one place that decides it, for a new alert and a held one. */
+private boolean placeAlertWanted(String memberId, String placeId, boolean arrived) {
+    return settings.placeAlertsEnabled && (settings.placeAlertMembers ?: []).contains(memberId) &&
+        (settings.placeAlertPlaces ?: []).contains(placeId) && placeAlertWhen() != (arrived ? "leave" : "arrive")
+}
+
+// Held alerts are kept per member: replies for two members can be handled at the same moment, and with one
+// shared map the later save would drop the other member's alert.
+private Map placePending(String memberId) {
+    String key = "placePending-${memberId}"
+    return [:] + ((state[key] ?: [:]) as Map)
+}
+
+private void savePlacePending(String memberId, Map pending) {
+    String key = "placePending-${memberId}"
+    if (pending) state[key] = pending else state.remove(key)
+}
+
+/**
+ * Scheduled by schedulePlaceFlush(): sends the held alerts whose wait is over.
+ */
+def flushPlaceAlerts() {
+    sendHeldPlaceAlerts(now() + 1000L)
+    schedulePlaceFlush()
+}
+
+/** Sends the held alerts due by dueBy, with the time the member actually arrived or left. */
+private void sendHeldPlaceAlerts(long dueBy) {
+    settings.users?.each { id ->
+        String memberId = id.toString()
+        Map pending = placePending(memberId)
+        Map due = pending.findAll { k, v -> (v.due as long) <= dueBy }
+        if (!due) return
+        savePlacePending(memberId, pending.findAll { k, v -> !due.containsKey(k) })
+        due.each { k, v ->
+            boolean arrived = (v.arrived == true)
+            if (placeAlertWanted(memberId, k.toString(), arrived)) sendPlaceAlert(memberId, k.toString(), arrived, v.at as long)
+        }
+    }
+}
+
+/**
+ * Arms flushPlaceAlerts for the earliest held alert. Also called by scheduleSlowTimer(), whose
+ * unschedule() cancels every job.
+ */
+private void schedulePlaceFlush() {
+    List dueTimes = (settings.users ?: []).collectMany { placePending(it.toString()).values().collect { v -> v.due as long } }
+    if (!dueTimes) return
+    long secs = Math.max(1L, (long) Math.ceil((dueTimes.min() - now()) / 1000d))
+    runIn(secs, "flushPlaceAlerts")
+}
+
+private void sendPlaceAlert(String memberId, String placeId, boolean arrived, long atMs) {
+    String template = arrived ? (settings.placeArriveMsg ?: PLACE_ARRIVE_MSG) : (settings.placeLeaveMsg ?: PLACE_LEAVE_MSG)
+    String msg = fillPlaceMessage(template, memberFirstName(memberId), placeName(placeId), atMs)
+    sendPlaceNotification(msg)
+    log.info("Place Alerts: ${showNamesInLogs() ? msg : "member:${memberId} ${arrived ? 'arrived at' : 'left'} place:${placeId}"}")
+    List entries = (state.placeAlertLog ?: []) as List
+    state.placeAlertLog = ([[ms: atMs, text: msg]] + entries).take(PLACE_ALERT_LOG_SIZE)
+}
+
+private void sendPlaceNotification(String msg) {
+    settings.placeAlertDevices?.each { dev ->
+        try {
+            dev.deviceNotification(msg)
+        } catch (e) {
+            log.error("Place Alerts: ${dev?.displayName}: ${e}")
+        }
+    }
+}
+
+private void sendTestPlaceAlert() {
+    state.placeAlertTestStatusPending = true   // tell the page to display the result on re-render
+    if (isEmpty(settings.placeAlertDevices)) {
+        state.placeAlertTestStatus = "<span style='color:#a00'>&#10007; Choose a notify device first.</span>"
+        return
+    }
+    String memberId = (settings.placeAlertMembers ?: [])[0]
+    String placeId = (settings.placeAlertPlaces ?: [])[0]
+    String name = memberId ? memberFirstName(memberId) : "Alex"
+    String place = placeId ? placeName(placeId) : "School"
+    String msg = fillPlaceMessage(settings.placeArriveMsg ?: PLACE_ARRIVE_MSG, name, place, now()) + " (test)"
+    sendPlaceNotification(msg)
+    state.placeAlertTestStatus = "<span style='color:#080'>&#10003; Sent: ${htmlText(msg)}</span>"
+}
+
+private String fillPlaceMessage(String template, String name, String place, long atMs) {
+    return template.replace("%name%", name ?: "").replace("%place%", place ?: "").replace("%time%", formatTime(atMs))
+}
+
+/**
+ * Place Alerts page status: where each watched member is, then the most recent alerts.
+ */
+private String placeStatusHtml() {
+    Map names = trackedMemberOptions()
+    List members = (settings.placeAlertMembers ?: []).findAll { names.containsKey(it) }
+    List watched = settings.placeAlertPlaces ?: []
+    if (!members || !watched) return "<small style='color:#666'>Choose places and members above to see where everyone is.</small>"
+
+    Map placeNames = (state.places ?: []).collectEntries { [it.id, it.name] }
+    String rows = members.collect { id ->
+        Map inside = state["placesIn-${id}"] as Map
+        String at
+        if (inside == null) {
+            at = "<span style='color:#666'>Waiting for a location update</span>"
+        } else {
+            Map here = inside.findAll { k, v -> watched.contains(k) && placeNames.containsKey(k) }
+            at = here ? here.collect { k, v -> "${htmlText(placeNames[k])} <span style='color:#666'>since ${formatTime(v as Long, true)}</span>" }.join(", ")
+                      : "<span style='color:#666'>Not at a watched place</span>"
+        }
+        "<tr><td style='padding:4px 24px 4px 0'>${htmlText(names[id])}</td><td style='padding:4px 0'>${at}</td></tr>"
+    }.join("")
+
+    String recent = (state.placeAlertLog ?: []).collect { e ->
+        "<div><span style='color:#666;display:inline-block;min-width:120px'>${formatTime(e.ms as Long, true)}</span>${htmlText(e.text)}</div>"
+    }.join("")
+    return "<table style='border-collapse:collapse'>${rows}</table>" +
+        "<div style='margin-top:14px;font-weight:bold'>Recent Alerts</div>" +
+        (recent ?: "<small style='color:#666'>None yet</small>")
+}
+
+private String placeAlertsSummary() {
+    if (!settings.placeAlertsEnabled) return "Off. Get a notification when someone arrives at or leaves a place"
+    int places = (settings.placeAlertPlaces ?: []).size()
+    int members = (settings.placeAlertMembers ?: []).size()
+    return "On: ${places} ${places == 1 ? 'place' : 'places'}, ${members} ${members == 1 ? 'member' : 'members'}"
+}
+
+private String placeAlertWhen() { return settings.placeAlertWhen ?: "both" }
+
+private String placeName(String placeId) {
+    return state.places?.find { it.id == placeId }?.name ?: "a place"
+}
+
+private String placeLogName(String placeId) {
+    return showNamesInLogs() ? placeName(placeId) : placeId
+}
+
+private String memberFirstName(String memberId) {
+    return state.members?.find { it.id == memberId }?.firstName ?: memberId
+}
+
+/**
+ * Turning Place Alerts off forgets where everyone was, so turning it back on later starts fresh instead
+ * of comparing against old positions.
+ */
+private void clearPlaceAlertState() {
+    removeStateKeysWithPrefix(["placesIn-", "placePending-"])
+    unschedule("flushPlaceAlerts")
+}
+
+/**
+ * Places from the v6 API, used only by Place Alerts (its Refresh Places button and the background refresh).
+ * v3 /circles/{id}/places, which Setup's Fetch Places still uses so nothing changes for existing installs,
+ * leaves out places added recently in the Life360 app; v6 returns them all, with the same ids.
+ * v6 items: [id, name, latitude, longitude, radiusMeters, kind, circleId, ownerId, alerts]. They're stored
+ * in the v3 shape (numbers as strings, radiusMeters as radius) so everything that reads state.places,
+ * including the HOME place sent to the driver, sees the same thing whichever call wrote it.
+ * @return the places, or null when the reply has none
+ */
+private static List parseV6Places(json) {
+    List items = (json instanceof Map && json.items instanceof List) ? json.items : null
+    List places = items?.findAll { it?.id && it.latitude != null && it.longitude != null && it.radiusMeters != null }
+        ?.collect { [id: it.id, name: it.name, latitude: it.latitude.toString(), longitude: it.longitude.toString(), radius: it.radiusMeters.toString()] }
+    return places ?: null
+}
+
+/**
+ * Refresh Places button on the Place Alerts page. Keeps the current list when the reply has no places.
+ */
+private void refreshPlacesFromV6() {
+    state.placesRefreshStatusPending = true   // tell the page to display the result on re-render
+    if (isEmpty(circle)) return
+    def params = life360Params("/circles/${circle}/places", 6)
+    def cookies = state["cookies"]
+    if (cookies) params["headers"]["Cookie"] = cookies
+    if (getLogRawPayload()) log.trace("refreshPlacesFromV6: GET ${params.uri}")
+    try {
+        httpGet(params) { response ->
+            captureCookies(response)
+            if (getLogRawPayload()) log.trace("refreshPlacesFromV6: ${response.status} ${response.data}")
+            List places = (response.status == 200) ? parseV6Places(response.data) : null
+            if (places) {
+                if (places != state.places) {
+                    state.places = places
+                    forceNextDeviceUpdate()   // the HOME place may have changed size
+                }
+                if (logEnable) log.debug("refreshPlacesFromV6: ${places.size()} places: ${places.collect { showNamesInLogs() ? it.name : it.id }}")
+                state.placesRefreshStatus = "<span style='color:#080'>&#10003; Places refreshed</span>"
+            } else {
+                log.warn("refreshPlacesFromV6: status:${response.status}, no places in the reply; keeping the current list")
+                state.placesRefreshStatus = "<span style='color:#a00'>&#10007; Life360 sent no places (${response.status}); keeping the current list</span>"
+            }
+        }
+    } catch (e) {
+        handleException("refresh places", e)
+        state.placesRefreshStatus = "<span style='color:#a00'>&#10007; Couldn't refresh places; keeping the current list</span>"
+    }
+}
+
+/**
+ * Re-reads the circle's places from the v6 API in the background (on the roster refresh, while Place
+ * Alerts is on), so places added in Life360 show up without pressing Refresh Places. Keeps the current
+ * list on any error or an empty reply.
+ */
+private void refreshPlacesInBackground() {
+    if (isEmpty(circle)) return
+    def params = life360Params("/circles/${circle}/places", 6)
+    def cookies = state["cookies"]
+    if (cookies) params["headers"]["Cookie"] = cookies
+    asynchttpGet("handlePlacesResponse", params)
+}
+
+def handlePlacesResponse(response, data) {
+    Integer status = response.status
+    if (!status) {
+        if (logEnable) log.debug("handlePlacesResponse: network error: ${response.getErrorMessage() ?: "(no details)"}")
+        return
+    }
+    captureCookiesAsync(response)
+    if (status != 200) {
+        if (logEnable) log.debug("handlePlacesResponse: status:${status}; keeping the current places list")
+        return
+    }
+    List places
+    try {
+        places = parseV6Places(response.json)
+    } catch (e) {
+        log.warn("handlePlacesResponse: could not read places: ${e.message}")
+        return
+    }
+    if (!places || places == state.places) return
+    state.places = places
+    forceNextDeviceUpdate()   // record who is already at a new place before it can be watched; HOME may also have changed
+    if (logEnable) log.debug("handlePlacesResponse: places list updated (${places.size()} places)")
+}
+
+private static Double parseDouble(value) {
+    if (value == null) return null
+    try {
+        return value.toString().toDouble()
+    } catch (ignored) {
+        return null
+    }
+}
+
+// great-circle distance in meters
+private static double distanceMeters(double lat1, double lng1, double lat2, double lng2) {
+    double dLat = Math.toRadians(lat2 - lat1)
+    double dLng = Math.toRadians(lng2 - lng1)
+    double sinLat = Math.sin(dLat / 2d)
+    double sinLng = Math.sin(dLng / 2d)
+    double a = sinLat * sinLat + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2)) * sinLng * sinLng
+    return 2d * EARTH_RADIUS_M * Math.asin(Math.sqrt(a))
+}
+
+/** "8:02 AM", or with dayIfNotToday "Nov 19, 8:02 AM" for a time before today, in the hub's time zone. */
+private String formatTime(Long ms, boolean dayIfNotToday = false) {
+    if (!ms) return ""
+    TimeZone tz = location.timeZone ?: TimeZone.getDefault()
+    Date d = new Date(ms)
+    boolean today = d.format("yyyyMMdd", tz) == new Date().format("yyyyMMdd", tz)
+    return d.format((dayIfNotToday && !today) ? "MMM d, h:mm a" : "h:mm a", tz)
 }
 
 void captureCookies(response) {
@@ -1444,7 +2184,7 @@ private String cookieJarSummary() {
         String name = entry.substring(0, eq)
         if (!raw) return name
         String val = entry.substring(eq + 1)
-        return "${name}=${val.take(8)}…"
+        return "${name}=${val.take(8)}\u2026"
     }.join(", ")
 }
 
@@ -1468,7 +2208,7 @@ void captureCookiesAsync(response) {
                 if (logEnable) {
                     log.debug("captureCookiesAsync: ${isNew ? 'added' : 'updated'} '${name}'")
                 }
-                if (getLogRawPayload()) log.trace("captureCookiesAsync: Set-Cookie: ${cookieVal.take(60)}…")
+                if (getLogRawPayload()) log.trace("captureCookiesAsync: Set-Cookie: ${cookieVal.take(60)}\u2026")
             } else if (logEnable) {
                 log.debug("captureCookiesAsync: ignored malformed Set-Cookie (no name=value)")
             }
@@ -1504,20 +2244,26 @@ private boolean mergeCookie(String cookieVal) {
 }
 
 /**
- * Drop the session-bound cache (cookies + per-member etags). Mirrors what
+ * Drop the session-bound cache (cookies + per-member backoff). Mirrors what
  * ha-life360's coordinator does when it sees a LoginError before re-auth.
  */
 void clearSessionCache() {
-    if (logEnable) log.debug("clearSessionCache: dropping cookie jar [${cookieJarSummary()}] + etags/backoff (likely after auth failure)")
+    if (logEnable) log.debug("clearSessionCache: dropping cookie jar [${cookieJarSummary()}] + backoff (likely after auth failure)")
     state.remove("cookies")
     // only session-scoped keys — identity keys (inTransit) survive a re-auth so transit state
     // isn't lost when a token is merely re-pasted.
     removeStateKeysWithPrefix(MEMBER_STATE_PREFIXES_SESSION)
 }
 
+// memory first (current at once, even before an async handler's state is saved), state after a reboot
 boolean isMemberInTransit(memberId) {
-    def inTransit = state["inTransit-${memberId}"]
-    return inTransit != null && inTransit
+    Long m = rtGet("inTransit-${memberId}")
+    return m != null ? m == 1L : (state["inTransit-${memberId}"] == true)
+}
+
+// cron for a repeat every secs seconds (under a minute) or whole minutes
+private static String cronForSecs(int secs) {
+    return secs < SECS_PER_MIN ? "0/${secs} * * * * ? *" : "0 */${(int)(secs / SECS_PER_MIN)} * * * ? *"
 }
 
 // ----------------------------------------------------------------------------
@@ -1543,7 +2289,7 @@ def renderView() {
                 battery   : (dev.currentValue("battery") ?: "").toString(),
                 presence  : (dev.currentValue("presence") ?: "").toString(),
                 updated   : (dev.currentValue("lastLocationUpdate") ?: "").toString(),
-                inTransit : (dev.currentValue("isMoving") ?: dev.currentValue("inTransit") ?: "false").toString()
+                inTransit : (dev.currentValue("inTransit") ?: "false").toString()
             ]
         } catch (e) {
             if (logEnable) log.debug("renderView: skipping ${dev.displayName}: ${e}")
@@ -1611,7 +2357,7 @@ private String buildOsmMapHtml(String membersJson, int count) {
 <style>${commonMapStyles()}</style>
 </head>
 <body>
-${count == 0 ? '<div class="l360-empty">No members with location data yet.<br>Wait for the next poll, then refresh.</div>' : '<div id="map"></div><div class="l360-status" id="status">Loading…</div>'}
+${count == 0 ? '<div class="l360-empty">No members with location data yet.<br>Wait for the next poll, then refresh.</div>' : '<div id="map"></div><div class="l360-status" id="status">Loading\u2026</div>'}
 <script>
   var members = ${membersJson};
   ${popupBuilderJs()}
@@ -1653,7 +2399,7 @@ ${count == 0 ? '<div class="l360-empty">No members with location data yet.<br>Wa
       map.fitBounds(bounds, { padding: [40, 40] });
     }
 
-    document.getElementById('status').textContent = members.length + ' member' + (members.length === 1 ? '' : 's') + ' · OSM · auto-refresh 60s';
+    document.getElementById('status').textContent = members.length + ' member' + (members.length === 1 ? '' : 's') + ' \u00b7 OSM \u00b7 auto-refresh 60s';
     setTimeout(function() { window.location.reload(); }, 60000);
   }
 </script>
@@ -1677,7 +2423,7 @@ private String buildGoogleMapHtml(String membersJson, int count, String apiKeyRa
 <style>${commonMapStyles()}</style>
 </head>
 <body>
-${count == 0 ? '<div class="l360-empty">No members with location data yet.<br>Wait for the next poll, then refresh.</div>' : '<div id="map"></div><div class="l360-status" id="status">Loading…</div>'}
+${count == 0 ? '<div class="l360-empty">No members with location data yet.<br>Wait for the next poll, then refresh.</div>' : '<div id="map"></div><div class="l360-status" id="status">Loading\u2026</div>'}
 <script>
   var members = ${membersJson};
   ${popupBuilderJs()}
@@ -1729,7 +2475,7 @@ ${count == 0 ? '<div class="l360-empty">No members with location data yet.<br>Wa
       map.fitBounds(bounds, 60);
     }
 
-    document.getElementById('status').textContent = members.length + ' member' + (members.length === 1 ? '' : 's') + ' · Google · auto-refresh 60s';
+    document.getElementById('status').textContent = members.length + ' member' + (members.length === 1 ? '' : 's') + ' \u00b7 Google \u00b7 auto-refresh 60s';
     setTimeout(function() { window.location.reload(); }, 60000);
   }
 </script>

@@ -18,13 +18,53 @@
 
 11/07
 - Chromecast+: lead-in delay now accepts fractional seconds (e.g. 0.5)
+- Life360+: fixed the watchdog staying silent when an outage continues past a reboot or Done
+- Life360+: fewer Life360 requests while a member is moving
+- Life360+: acceleration no longer stays active at home while Life360 still says driving
+- Life360+: removed the Minimum 'Transit' Speed setting
+
+11/08
+- Life360+: removed the isMoving attribute in favor of inTransit
+- Life360+: new Early Parked Detection setting
+- Life360+: removed the Minimum 'Driving' Speed setting
+
+11/09
+- Life360+: a Life360 rate-limit pause now lasts at most 15 minutes
+
+11/10
+- Life360+: new Timing Stats table shows where the app spends its time
 
 11/12
 - Chromecast+: images (.jpg, .png, .gif, .webp) can now be cast to displays
 - Chromecast+: new showImage command shows a picture for a set time at a set volume
 
+11/13
+- Life360+: lighter hub load while members are moving
+
 11/16
 - Chromecast+: showImage now casts camera snapshot URLs that have no file extension
 
+11/20
+- Life360+: simpler settings page, with advanced options moved to their own page
+- Life360+: fixed garbled symbols in settings, error messages, notifications and logs
+- Life360+: new Place Alerts notify you when someone arrives at or leaves a place
+
 11/22
 - Chromecast+: fixed showImage sometimes leaving a blank cast screen for 5 minutes
+
+12/15
+- File Manager+: blocked file access through the Hubitat cloud, local network only
+- File Manager+: the dashboard no longer saves the access token in the browser, and the download log no longer shows it
+- File Manager+: a bookmark of /local/file-manager-dashboard.html now asks for the token on each visit; bookmark the link on the app page instead
+
+12/22
+- Chromecast+: new Play announcements from File Manager setting for speakers that skip short ones
+- Chromecast+: log a warning when a speaker reports an error playing an announcement
+- Life360+: the main page warns when updates have stopped or polling is disabled
+- Life360+: Place Alerts no longer fire when someone just drives past a place
+
+12/23
+- Chromecast+: announcements over a picture now play at the normal volume
+- Chromecast+: a picture that fails to load no longer cuts off an announcement
+- Chromecast+: a timed picture that fails to load no longer leaves a blank cast screen
+- Chromecast+: a picture shown during an announcement no longer leaves the volume changed

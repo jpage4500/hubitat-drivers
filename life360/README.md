@@ -10,7 +10,7 @@ A pair of files — **app** ([life360_app.groovy](life360_app.groovy)) and **dri
 
 Per member: latitude/longitude/accuracy, current address (or `"Home"` inside the configured HOME radius), distance from HOME, battery %, charging, WiFi, in-transit, driving, speed, and a "since" timestamp. Each member's child device also reports Hubitat presence (`present` / `not present`) based on the HOME place.
 
-Optional extras: dynamic polling (faster when a member is moving), map view of all members via a built-in `/view` endpoint, per-member location history, HTML dashboard tiles, token-expiry push notifications with auto-recovery, and **Force Update** (push a GPS fix request to a member's phone on demand).
+Optional extras: dynamic polling (faster when a member is moving), map view of all members via a built-in `/view` endpoint, per-member location history, HTML dashboard tiles, token-expiry push notifications with auto-recovery, **Place Alerts** (a notification when someone arrives at or leaves a Life360 Place), and **Force Update** (push a GPS fix request to a member's phone on demand).
 
 **Works with the HD+ dashboard:** <https://joe-page-software.gitbook.io/hubitat-dashboard/tiles/location-life360>
 
@@ -42,7 +42,7 @@ The token is equivalent to your Life360 password — treat it as a secret. Token
 
 - **Map view URL contains a live access token.** Anyone with LAN access to your hub and that URL can pull every tracked member's live coordinates. Don't share it or screenshot it. If the token leaks, disable and re-enable OAuth (Apps Code → Life360+ → OAuth) to rotate it.
 - **Google Maps API key is visible in page HTML.** If you set one, lock it down in Google Cloud Console: HTTP-referrer restriction to your hub's hostname, API restriction to _Maps JavaScript API_ only.
-- **Logs may include names, places, and coordinates.** Turn off _Include Names and Places in Logs_ and _Include Google Maps Link in Logs_ (app settings → Logging) before sharing hub logs publicly.
+- **Logs may include names, places, and coordinates.** Turn off _Include Names and Places in Logs_ and _Include Google Maps Link in Logs_ (app settings → Advanced Settings → Logging) before sharing hub logs publicly.
 - Cloudflare cookies are load-bearing — missing them causes 403s and polling goes dark. See [APP_SPEC.md](APP_SPEC.md) §0 if you're debugging auth failures.
 
 ## Related files
