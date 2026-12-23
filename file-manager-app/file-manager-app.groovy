@@ -1,6 +1,7 @@
 import groovy.json.JsonOutput
 import groovy.transform.Field
 import java.nio.file.AccessDeniedException
+import java.nio.file.NoSuchFileException
 
 definition(
     name: "File Manager+",
@@ -116,12 +117,18 @@ def initialize() {
 // Used instead of spaces in filenames/folders for Hubitat compatibility
 def getSpaceChar() { return '.' }
 
-// Main method to get all files from Hubitat
+// The stored files, without the hub's own File Manager folders (app code cannot reach their files).
+// Throws when the hub cannot list them: a decision to write or delete must not rest on an empty list.
+List listHubFiles() {
+    def files = getHubFiles()
+    if (files == null) throw new IllegalStateException("The hub did not list its files")
+    return files.findAll { it.type == null || it.type == 'file' }
+}
+
+// The stored files for display: an empty list when the hub cannot list them
 def getAllFiles() {
     try {
-        def allFiles = getHubFiles()
-        //logDebug("getAllFiles: ${allFiles.size()} files"
-        return allFiles
+        return listHubFiles()
     } catch (Exception e) {
         log.error "Error getting files: ${e.message}"
         return []
@@ -174,15 +181,19 @@ static boolean isValidFolderName(String name) {
     return isValidName(name) && !name.contains('_')
 }
 
+// A folder's marker: folder_<name>_folder.marker, with a name of at least one character
 static boolean isMarker(String name) {
-    return name.startsWith(FOLDER_PREFIX) && name.endsWith(FOLDER_NAME_SUFFIX)
+    return name.length() > FOLDER_PREFIX.length() + FOLDER_NAME_SUFFIX.length() &&
+        name.startsWith(FOLDER_PREFIX) && name.endsWith(FOLDER_NAME_SUFFIX)
+}
+
+static String markerFolder(String marker) {
+    return marker.substring(FOLDER_PREFIX.length(), marker.length() - FOLDER_NAME_SUFFIX.length())
 }
 
 // Names of the folders that have a marker file
 static List<String> folderNamesIn(files) {
-    return files.findAll { isMarker(it.name) }.collect {
-        it.name.substring(FOLDER_PREFIX.length(), it.name.length() - FOLDER_NAME_SUFFIX.length())
-    }
+    return files.findAll { isMarker(it.name) }.collect { markerFolder(it.name) }
 }
 
 // The folder a stored file belongs to, or null for a top-level file.
@@ -192,48 +203,85 @@ static String folderOf(String fileName, List<String> folderNames) {
     return matches ? matches.max { it.length() } : null
 }
 
+// The stored name of baseName in folder (null: top level), or null when that name would read as a marker
+// or as a file of another folder: with old folders a and a_b, b_x.txt in a is stored as folder_a_b_x.txt, a file of a_b.
+static String nameIn(String folder, String baseName, List<String> folderNames) {
+    String name = folder ? FOLDER_PREFIX + folder + "_" + baseName : baseName
+    return (!isMarker(name) && folderOf(name, folderNames) == folder) ? name : null
+}
+
+static String notInFolderMessage(String folder, String baseName, List<String> folderNames) {
+    String name = folder ? FOLDER_PREFIX + folder + "_" + baseName : baseName
+    String other = folderOf(name, folderNames)
+    return other ? "${baseName} would be stored as ${name}, a file of folder ${other}" : "${name} would be read as a folder"
+}
+
+// Stored file name -> size in bytes
+static Map<String, Long> sizesOf(files) {
+    Map<String, Long> sizes = [:]
+    files.each { sizes[it.name as String] = (it.size as String).toLong() }
+    return sizes
+}
+
 // Stored name for an uploaded file: spaces become getSpaceChar(), a folder adds its prefix
 String storedName(String filename, String folder) {
     String name = filename.replaceAll(' ', getSpaceChar())
     return folder ? FOLDER_PREFIX + folder.replaceAll(' ', getSpaceChar()) + "_" + name : name
 }
 
-// Size of a stored file, or -1 when it does not exist or cannot be read
-int fileSize(String name) {
+// Copies a file to a new name and deletes the original only once the copy reads back whole.
+// sizes is a listing taken by the caller (name -> size); it is updated when the copy is done.
+// Returns null when done, else [status, message]; the original is kept in every failure.
+def copyThenDelete(String from, String to, Map<String, Long> sizes) {
+    if (sizes.containsKey(to)) return [409, "${to} already exists"]
+    Long size = sizes[from]
+    if (size == null) return [404, "File not found: ${from}"]
+    byte[] content = size == 0 ? new byte[0] : safeDownloadHubFile(from)
+    if (content == null || content.length != size) return [500, "Could not read ${from}"]
+    try {
+        safeUploadHubFile(to, content)
+    } catch (Exception e) {
+        deleteQuietly(to)
+        return [500, "Could not write ${to}: ${e.message}"]
+    }
+    if (!readsBack(to, content.length)) {
+        deleteQuietly(to)   // it did not exist before: only a bad copy goes
+        return [500, "Could not write ${to}"]
+    }
+    try {
+        safeDeleteHubFile(from)
+    } catch (Exception e) {
+        sizes[to] = (long) content.length
+        return [500, "Copied ${from} to ${to} but could not delete ${from}: ${e.message}"]
+    }
+    sizes.remove(from)
+    sizes[to] = (long) content.length
+    return null
+}
+
+// True when the file reads back with this many bytes
+boolean readsBack(String name, int length) {
     try {
         byte[] bytes = downloadHubFile(name)
-        return bytes == null ? -1 : bytes.length
+        return bytes != null && bytes.length == length
     } catch (Exception e) {
-        return -1
+        return false
     }
 }
 
-// Copies a file to a new name and deletes the original only once the copy reads back whole.
-// Returns null when done, else [status, message] with the original untouched.
-def copyThenDelete(String from, String to) {
-    if (fileSize(to) >= 0) return [409, "${to} already exists"]
-    int size = fileSize(from)
-    if (size < 0) return [404, "File not found: ${from}"]
-    byte[] content = size == 0 ? new byte[0] : safeDownloadHubFile(from)
-    if (content == null) return [500, "Could not read ${from}"]
-    safeUploadHubFile(to, content)
-    if (fileSize(to) != content.length) return [500, "Could not write ${to}"]
-    safeDeleteHubFile(from)
-    return null
+void deleteQuietly(String name) {
+    try {
+        deleteHubFile(name)
+    } catch (Exception e) {
+        log.warn "Could not delete ${name}: ${e.message}"
+    }
 }
 
 // Get folders (only .marker files)
 def getFolders() {
-    def allFiles = getAllFiles()
-    def folders = allFiles.findAll {
-        it.name.startsWith(FOLDER_PREFIX) && it.name.endsWith(FOLDER_NAME_SUFFIX)
-    }
-    return folders.collect { file ->
-        def folderName = file.name.substring(FOLDER_PREFIX.length())
-        // Remove the marker suffix
-        folderName = folderName.replace(FOLDER_NAME_SUFFIX, '')
+    return getAllFiles().findAll { isMarker(it.name) }.collect { file ->
         [
-            name        : folderName,
+            name        : markerFolder(file.name),
             fullName    : file.name,
             size        : file.size,
             lastModified: file.date,
@@ -277,29 +325,33 @@ def createFolder(String folderName) {
 }
 
 // Delete a folder and all its contents
-// This deletes the marker file and ALL files in the folder (files with the folder's prefix)
+// This deletes ALL files in the folder (files with the folder's prefix), then the marker file.
+// Returns the number of files deleted, or -1 when the listing or a delete failed (the marker then stays).
 def deleteFolder(String folderName) {
     try {
-        def allFiles = getAllFiles()
+        def allFiles = listHubFiles()
         def folderNames = folderNamesIn(allFiles)
         def marker = "${FOLDER_PREFIX}${folderName}${FOLDER_NAME_SUFFIX}"
-        // Find all files in the folder, including the marker file
-        def folderFiles = allFiles.findAll {
-            it.name == marker || (!isMarker(it.name) && folderOf(it.name, folderNames) == folderName)
-        }
-
-        def deletedCount = 0
+        def folderFiles = allFiles.findAll { !isMarker(it.name) && folderOf(it.name, folderNames) == folderName }
+        def failed = []
         folderFiles.each { file ->
             logDebug("Deleting file: ${file.name}")
-            safeDeleteHubFile(file.name)
-            deletedCount++
+            try {
+                safeDeleteHubFile(file.name)
+            } catch (Exception e) {
+                failed << file.name
+            }
         }
-
-        log.info "Deleted folder ${folderName} with ${deletedCount} files"
-        return deletedCount
+        if (failed) {
+            log.error "Folder ${folderName}: could not delete ${failed}"
+            return -1
+        }
+        if (allFiles.any { it.name == marker }) safeDeleteHubFile(marker)
+        log.info "Deleted folder ${folderName} with ${folderFiles.size()} files"
+        return folderFiles.size()
     } catch (Exception e) {
         log.error "Error deleting folder ${folderName}: ${e.message}"
-        return 0
+        return -1
     }
 }
 
@@ -414,11 +466,29 @@ def uploadFile() {
     if (!isValidName(filename.replaceAll(' ', getSpaceChar()))) {
         return renderResponse(400, "Invalid file name: ${filename} (allowed: ${NAME_RULE})")
     }
-    if (folder && !folderNamesIn(getAllFiles()).contains(folder)) {
+    String safeFolder = folder ? folder.replaceAll(' ', getSpaceChar()) : null
+    def files
+    try {
+        files = listHubFiles()
+    } catch (Exception e) {
+        log.error "Upload ${filename}: could not list files: ${e.message}"
+        return renderResponse(500, "Could not list files: ${e.message}")
+    }
+    def folderNames = folderNamesIn(files)
+    if (safeFolder && !folderNames.contains(safeFolder)) {
         return renderResponse(404, "Folder not found: ${folder}")
     }
-    if (storedName(filename, folder) == DASHBOARD_FILENAME) {
+    String baseName = filename.replaceAll(' ', getSpaceChar())
+    String target = nameIn(safeFolder, baseName, folderNames)
+    if (!target) {
+        return renderResponse(409, notInFolderMessage(safeFolder, baseName, folderNames))
+    }
+    if (target == DASHBOARD_FILENAME) {
         return renderResponse(400, "Cannot replace dashboard file: ${DASHBOARD_FILENAME}")
+    }
+    // replace: false (the dashboard sends it when it had to change the name) refuses an existing file
+    if (params.replace == false && files.any { it.name == target }) {
+        return renderResponse(409, "${target} already exists")
     }
 
     // Decode base64 content
@@ -430,7 +500,7 @@ def uploadFile() {
         return renderResponse(400, "Invalid content for ${filename}")
     }
 
-    def success = uploadFileWithOrganization(filename, fileContent, folder)
+    def success = uploadFileWithOrganization(target, fileContent, null)
 
     if (success) {
         return renderResponse(200, "File uploaded successfully")
@@ -454,15 +524,11 @@ def deleteFile() {
     }
 
     logDebug("Deleting file: ${filename}")
-    def allFiles = getAllFiles()
-    def allFileNames = allFiles.collect { it.name }
-
-    if (!allFileNames.contains(filename)) {
-        log.error "File not found: ${filename}"
-        return renderResponse(404, "file not found: ${filename}")
-    }
-
     try {
+        if (!listHubFiles().any { it.name == filename }) {
+            log.error "File not found: ${filename}"
+            return renderResponse(404, "file not found: ${filename}")
+        }
         safeDeleteHubFile(filename)
         return renderResponse(200, "File deleted successfully")
     } catch (Exception e) {
@@ -480,9 +546,18 @@ def downloadFile() {
     }
 
     try {
-        byte[] bytes = safeDownloadHubFile(filename)
-        if (!bytes) {
+        byte[] bytes
+        try {
+            bytes = safeDownloadHubFile(filename)
+        } catch (NoSuchFileException e) {
             return renderResponse(404, "File not found: ${filename}")
+        }
+        if (bytes == null) {
+            // No bytes: the listing tells a missing or empty file from one that could not be read
+            Long size = sizesOf(listHubFiles())[filename]
+            if (size == null) return renderResponse(404, "File not found: ${filename}")
+            if (size != 0) return renderResponse(500, "Could not read ${filename}")
+            bytes = new byte[0]
         }
 
         def ext = filename.tokenize('.').last().toLowerCase()
@@ -570,15 +645,20 @@ def moveFile() {
     }
 
     try {
-        def folderNames = folderNamesIn(getAllFiles())
-        if (targetFolder && !folderNames.contains(targetFolder)) {
+        def files = listHubFiles()
+        def folderNames = folderNamesIn(files)
+        String toFolder = targetFolder ? targetFolder.replaceAll(' ', getSpaceChar()) : null
+        if (toFolder && !folderNames.contains(toFolder)) {
             return renderResponse(404, "Folder not found: ${targetFolder}")
         }
 
         // Remove the file's current folder prefix, if any
         String fromFolder = folderOf(filename, folderNames)
         String baseFilename = fromFolder ? filename.substring((FOLDER_PREFIX + fromFolder + "_").length()) : filename
-        String newFilename = targetFolder ? FOLDER_PREFIX + targetFolder + "_" + baseFilename : baseFilename
+        String newFilename = nameIn(toFolder, baseFilename, folderNames)
+        if (!newFilename) {
+            return renderResponse(409, notInFolderMessage(toFolder, baseFilename, folderNames))
+        }
 
         logDebug("moveFile: file: ${filename} -> ${newFilename}")
 
@@ -590,7 +670,7 @@ def moveFile() {
             return renderResponse(400, "Cannot replace dashboard file: ${DASHBOARD_FILENAME}")
         }
 
-        def failure = copyThenDelete(filename, newFilename)
+        def failure = copyThenDelete(filename, newFilename, sizesOf(files))
         if (failure) {
             return renderResponse(failure[0], failure[1])
         }
@@ -619,68 +699,98 @@ def renameFile() {
     logDebug("Renaming ${isFolder ? 'folder' : 'file'}: ${oldName} to ${newName}")
 
     try {
-        def allFiles = getAllFiles()
+        def allFiles = listHubFiles()
         def folderNames = folderNamesIn(allFiles)
+        Map<String, Long> sizes = sizesOf(allFiles)
         if (isFolder) {
-            if (!isValidFolderName(newName)) {
-                return renderResponse(400, "Invalid folder name: ${newName} (allowed: ${FOLDER_NAME_RULE})")
-            }
-            if (!folderNames.contains(oldName)) {
-                return renderResponse(404, "Folder not found: ${oldName}")
-            }
-            if (folderNames.contains(newName)) {
-                return renderResponse(409, "Folder already exists: ${newName}")
-            }
-            def oldMarker = "${FOLDER_PREFIX}${oldName}${FOLDER_NAME_SUFFIX}"
-            def newMarker = "${FOLDER_PREFIX}${newName}${FOLDER_NAME_SUFFIX}"
-            // New marker first, old marker last: a failure part way leaves both folders listed
-            byte[] marker = "Folder created: ${new Date()}".getBytes("UTF-8")
-            safeUploadHubFile(newMarker, marker)
-            if (fileSize(newMarker) != marker.length) {
-                return renderResponse(500, "Could not write ${newMarker}")
-            }
-            // Rename all files in the folder
-            def folderPrefixOld = FOLDER_PREFIX + oldName + "_"
-            def folderPrefixNew = FOLDER_PREFIX + newName + "_"
-            def filesToRename = allFiles.findAll { !isMarker(it.name) && folderOf(it.name, folderNames) == oldName }
-            logDebug("Renaming ${filesToRename.size()} files in folder ${oldName}")
-            def failures = []
-            filesToRename.each { file ->
-                def newFileName = folderPrefixNew + file.name.substring(folderPrefixOld.length())
-                def failure = copyThenDelete(file.name, newFileName)
-                if (failure) failures << failure[1]
-            }
-            if (failures) {
-                log.error "Folder rename ${oldName} -> ${newName}: ${failures}"
-                return renderResponse(500, "${failures.size()} of ${filesToRename.size()} files stayed in ${oldName}: ${failures[0]}")
-            }
-            safeDeleteHubFile(oldMarker)
-            return renderResponse(200, "Folder and contents renamed successfully")
-        } else {
-            // Rename a file, keeping it in its folder
-            String folder = folderOf(oldName, folderNames)
-            String prefix = folder ? FOLDER_PREFIX + folder + "_" : ""
-            String baseName = (prefix && newName.startsWith(prefix)) ? newName.substring(prefix.length()) : newName
-            if (!isValidName(baseName)) {
-                return renderResponse(400, "Invalid file name: ${newName} (allowed: ${NAME_RULE})")
-            }
-            String target = prefix + baseName
-            if (target == oldName) {
-                return renderResponse(200, "File name unchanged")
-            }
-            if (target == DASHBOARD_FILENAME) {
-                return renderResponse(400, "Cannot replace dashboard file: ${DASHBOARD_FILENAME}")
-            }
-            def failure = copyThenDelete(oldName, target)
-            if (failure) {
-                return renderResponse(failure[0], failure[1])
-            }
-            return renderResponse(200, "File renamed successfully")
+            return renameFolder(oldName, newName, allFiles, folderNames, sizes)
         }
+        // Rename a file, keeping it in its folder
+        String folder = folderOf(oldName, folderNames)
+        String prefix = folder ? FOLDER_PREFIX + folder + "_" : ""
+        String baseName = (prefix && newName.startsWith(prefix)) ? newName.substring(prefix.length()) : newName
+        if (!isValidName(baseName)) {
+            return renderResponse(400, "Invalid file name: ${newName} (allowed: ${NAME_RULE})")
+        }
+        if (!sizes.containsKey(oldName)) {
+            return renderResponse(404, "File not found: ${oldName}")
+        }
+        String target = nameIn(folder, baseName, folderNames)
+        if (!target) {
+            return renderResponse(409, notInFolderMessage(folder, baseName, folderNames))
+        }
+        if (target == oldName) {
+            return renderResponse(200, "File name unchanged")
+        }
+        if (target == DASHBOARD_FILENAME) {
+            return renderResponse(400, "Cannot replace dashboard file: ${DASHBOARD_FILENAME}")
+        }
+        def failure = copyThenDelete(oldName, target, sizes)
+        if (failure) {
+            return renderResponse(failure[0], failure[1])
+        }
+        return renderResponse(200, "File renamed successfully")
     } catch (Exception e) {
         log.error "Error renaming: ${oldName} to ${newName}: ${e.message}"
         return renderResponse(500, "Failed to rename: ${e.message}")
     }
+}
+
+// Renames a folder: new marker first, then each file, old marker last. A file that fails stays in the old folder,
+// both folders stay listed and the reply names it. state.folderRename records the pair until it completes, so the
+// same rename, or the one back, can run again to finish it; any other existing name is refused.
+def renameFolder(String oldName, String newName, allFiles, List<String> folderNames, Map<String, Long> sizes) {
+    if (!isValidFolderName(newName)) {
+        return renderResponse(400, "Invalid folder name: ${newName} (allowed: ${FOLDER_NAME_RULE})")
+    }
+    if (!folderNames.contains(oldName)) {
+        return renderResponse(404, "Folder not found: ${oldName}")
+    }
+    def pending = state.folderRename
+    boolean resuming = pending && ((pending.from == oldName && pending.to == newName) || (pending.from == newName && pending.to == oldName))
+    if (folderNames.contains(newName) && !resuming) {
+        return renderResponse(409, "Folder already exists: ${newName}")
+    }
+    def oldMarker = "${FOLDER_PREFIX}${oldName}${FOLDER_NAME_SUFFIX}"
+    def newMarker = "${FOLDER_PREFIX}${newName}${FOLDER_NAME_SUFFIX}"
+    state.folderRename = [from: oldName, to: newName]
+    if (!folderNames.contains(newName)) {
+        byte[] marker = "Folder created: ${new Date()}".getBytes("UTF-8")
+        try {
+            safeUploadHubFile(newMarker, marker)
+        } catch (Exception e) {
+            return renderResponse(500, "Could not write ${newMarker}: ${e.message}")
+        }
+        if (!readsBack(newMarker, marker.length)) {
+            return renderResponse(500, "Could not write ${newMarker}")
+        }
+        folderNames = folderNames + [newName]
+    }
+    def filesToRename = allFiles.findAll { !isMarker(it.name) && folderOf(it.name, folderNames) == oldName }
+    logDebug("Renaming ${filesToRename.size()} files in folder ${oldName}")
+    def failures = []
+    filesToRename.each { file ->
+        String baseName = file.name.substring((FOLDER_PREFIX + oldName + "_").length())
+        String target = nameIn(newName, baseName, folderNames)
+        def failure
+        try {
+            failure = target ? copyThenDelete(file.name, target, sizes) : [409, notInFolderMessage(newName, baseName, folderNames)]
+        } catch (Exception e) {
+            failure = [500, "${file.name}: ${e.message}"]
+        }
+        if (failure) failures << failure[1]
+    }
+    if (failures) {
+        log.error "Folder rename ${oldName} -> ${newName}: ${failures}"
+        return renderResponse(500, "${failures.size()} of ${filesToRename.size()} files stayed in ${oldName}: ${failures[0]}")
+    }
+    try {
+        safeDeleteHubFile(oldMarker)
+    } catch (Exception e) {
+        return renderResponse(500, "Files moved to ${newName}, but could not delete ${oldMarker}: ${e.message}")
+    }
+    state.remove('folderRename')
+    return renderResponse(200, "Folder and contents renamed successfully")
 }
 
 // Hubitat's cloud relay (cloud.hubitat.com) serves every app endpoint with the same access token,
@@ -752,6 +862,7 @@ void safeDeleteHubFile(String fileName) {
     }
 
     log.error "Failed to delete ${fileName} after 3 attempts"
+    throw new IllegalStateException("Failed to delete ${fileName} after 3 attempts")
 }
 
 private logDebug(msg) {
