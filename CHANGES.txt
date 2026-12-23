@@ -74,3 +74,9 @@
 - File Manager+: fixed top-level files whose names start with folder_ not showing
 - File Manager+: renaming a file inside a folder now keeps it in that folder
 - File Manager+: rename and move now refuse to replace an existing file
+- File Manager+: a rename or move that can't read the file or check its copy keeps the original and reports an error
+- File Manager+: an upload whose name had to change no longer replaces a file of the same name
+- File Manager+: fixed uploads to folders with spaces in their names from fm.sh
+- File Manager+: a folder rename stopped part way can be run again, or back, to finish it
+- File Manager+: deleting a file or folder now reports a delete that failed
+- File Manager+: empty files can be downloaded, and a missing file answers "not found"
