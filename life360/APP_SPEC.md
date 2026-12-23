@@ -110,7 +110,8 @@ Base path `https://api-cloudfront.life360.com/v{version}`.
 | Force fresh GPS fix         | `POST /circles/{circle}/members/{member}/request` | 3   | Body exactly `{"type":"location"}`, `Content-Type: application/json`, cookies required.                                                                                              |
 | Validate token / get units  | `GET /users/me`                                   | 3   | Check Token button, `installed()`/`updated()` (async), and the 5-min probe while the token is flagged expired.                                                                       |
 | List circles                | `GET /circles`                                    | 4   | Setup only (Fetch Circles). v4 no longer returns `memberCount`; the count is `state.members.size()`.                                                                                 |
-| List places                 | `GET /circles/{circle}/places`                    | 3   | Setup only (Fetch Places, HOME picker).                                                                                                                                              |
+| List places                 | `GET /circles/{circle}/places`                    | 3   | Setup only (Fetch Places, HOME picker). Leaves out places added recently in the Life360 app.                                                                                         |
+| List places (Place Alerts)  | `GET /circles/{circle}/places`                    | 6   | Place Alerts only: its Refresh Places button and the background refresh (§15). Returns every place, same ids as v3, in `items` with `radiusMeters`; stored in the v3 shape.           |
 
 **Not used:** `POST /oauth2/token.json` (the app takes a pasted bearer token, never credentials), webhooks
 and push subscriptions (disabled by Life360), and any V5/activity endpoint (`userActivity` is parsed if a
@@ -426,11 +427,29 @@ skipped. Lat/lng are rounded to 5 decimals. The separate `bpt-history` / `numOfC
 
 ## 9. Settings
 
-The settings list (names, types, defaults) is in [STATE_REFERENCE.md](STATE_REFERENCE.md). The page flows
+The settings list (names, types, defaults) is in [STATE_REFERENCE.md](STATE_REFERENCE.md). Setup flows
 STEP 1 token (**Check Token**) → STEP 2 circle (**Fetch Circles**) → STEP 3 HOME (**Fetch Places**) →
-STEP 4 members (**Fetch Members**) → STEP 5 **Fetch Locations** (shows the age of the last success), then
-Polling, Notifications, Logging, Map View and Force Update. A button result that must survive the single
-page re-render uses a `*StatusPending` flag that `mainPage()` clears on the next open.
+STEP 4 members (**Fetch Members**) → STEP 5 **Fetch Locations** (shows the age of the last success).
+
+Four pages:
+
+- **Main:** the steps inline until setup is complete (app installed, every step filled in, HOME still in the
+  fetched places, a successful fetch, no expired token). After that a status line (circle, home, member
+  count, age of the last success, **Refresh Now**) and a **Setup** link replace them. The status line shows a
+  warning instead of Connected when there is an error message, polling is disabled, or about 3 polls in a row
+  (at least 3 minutes) had no success. Then Polling, a Place Alerts link (once setup is complete),
+  Notifications (token-expiry alerts — kept on the main page because they only help if set up before the
+  token expires), Map View (link only), and a link to Advanced Settings.
+- **Setup:** STEP 1–5, for changes after setup is complete.
+- **Place Alerts:** see §15.
+- **Advanced Settings:** Units, Map Provider (Google Maps API key), Logging, and Troubleshooting (Force Update,
+  Log Raw API Diagnostics, Collect Timing Stats).
+
+Only the main page's Done runs `updated()`, so the other pages carry a note to press Done there too.
+
+Settings keep the same names whichever page shows them, so moving one between pages needs no migration. A
+button result that must survive the single page re-render uses a `*StatusPending` flag that
+`consumeButtonResults()`, called first by every page, clears on the next open.
 
 ---
 
@@ -625,3 +644,59 @@ is a candidate stop; compare its length with the window.
 - **`since` can be absent**, and an epoch needs `new Date(sEpoch * 1000L)` (not a duration).
 - **`Retry-After` comes from the async headers Map**, not `getFirstHeader`.
 - **`ctx` is shared by every member in a tick**; copy it (`ctx + [...]`) before adding a per-member key.
+
+---
+
+## 15. Place Alerts
+
+A notification when a watched member arrives at or leaves a watched Life360 Place. Off by default
+(`placeAlertsEnabled`). Places come from `state.places`, the same list STEP 3 uses, so Home is offered too.
+
+**Detection is done in Hubitat, not by Life360.** `checkPlaceAlerts()` runs after each changed location
+reaches the device (`onLocationResponse`, after `notifyChildDevice`), so unchanged-etag polls cost nothing.
+It measures the distance from the fix to each place's lat/lng and compares it with the place's radius:
+
+- **Inside** = within the radius. **Leaving** needs the radius plus `max(50 m, 25% of the radius)`, so GPS
+  jitter at the edge doesn't flip in and out.
+- **A rough fix decides nothing:** with `accuracy` above `max(radius, 100 m)` the previous answer for that
+  place stands.
+- **Every place, every member:** `placesIn-<memberId>` tracks all places for every member, not only the
+  watched ones, so adding a place or member to the watch lists while someone is already there sends nothing.
+- **First fix is silent:** a member with no `placesIn-` key yet (Place Alerts just turned on, a new member)
+  is recorded without alerts. Done with Place Alerts off clears the keys, so turning it back on starts fresh
+  instead of comparing against old positions.
+- **A place missing from `state.places`** (deleted in Life360, or left out by Setup's v3 Fetch Places until
+  the next v6 refresh) keeps its last answer in `placesIn-`, so it sends no leave now and no false arrive
+  when it comes back.
+
+Life360's own place name (`location.name`, which the driver puts in `address1`) isn't used: it names one place
+at a time, the driver overwrites it with "Home", and it can't be given an exit buffer.
+
+**Every alert is held first**, in `placePending-<memberId>`, and `flushPlaceAlerts` sends it once the wait is
+over with the time the member actually arrived or left:
+
+- **Ignore Short Stops** (`placeAlertShortStop`, default 2 min) holds an arrive. Leaving first drops it and
+  sends neither alert, so driving past a place is silent.
+- **Ignore Short Trips** (`placeAlertShortTrip`, default 2 min) holds a leave. Coming back first drops it and
+  sends neither alert.
+- An alert is held even when its kind is off in Alert When, so the opposite one is skipped too.
+- **The wait always outlasts the member's next poll** (`placeWaitMs`: at least the poll interval + 30 s).
+  Otherwise, with 5-minute polls a 2-minute wait would end before the app could see the member had moved on.
+- Held alerts are stored per member because replies for two members can be handled at the same moment, and a
+  shared map would lose one of them. `placeAlertWanted()` checks the settings again when an alert is sent.
+- `scheduleSlowTimer()`'s `unschedule()` cancels the flush job, so it re-arms it. The slow tick also sends any
+  held alert more than 15 s late, in case one member's reply replaced the job armed by another's.
+
+**Places come from the v6 API here.** v3 `/circles/{id}/places` (Setup's Fetch Places) leaves out places
+added recently in the Life360 app; v6 returns them all with the same ids. Setup keeps v3 so nothing changes
+for installs without Place Alerts. Place Alerts' **Refresh Places** button (`refreshPlacesFromV6`) and, while
+Place Alerts is on, each roster refresh (§4.2, `refreshPlacesInBackground`, async) read v6 and store the
+places in the v3 shape (`parseV6Places`). A changed list forces the next device update, so anyone already at a
+new place is recorded before it can be watched. An error or an empty list keeps the current one.
+
+**Messages:** `%name%` (first name), `%place%`, `%time%` (hub time zone) in `placeArriveMsg` /
+`placeLeaveMsg`, sent with `deviceNotification` to `placeAlertDevices`, which is separate from the token-expiry
+devices. Each alert is logged at info (the member and place IDs instead when names are hidden in logs) and
+kept in `placeAlertLog` (last 5) for the page's Status section. **Send Test Alert** sends the arrive message
+for the first watched member and place, with " (test)" added.
+

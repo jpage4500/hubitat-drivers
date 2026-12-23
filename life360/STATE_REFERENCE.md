@@ -6,7 +6,7 @@ Lookup map of every setting, state variable, scheduled job, subscription and chi
 
 ## App: Settings (user inputs)
 
-Configured via the app's preferences page. Read at runtime as `settings.<name>` or just `<name>`.
+Configured on the app's pages (main, Setup, Advanced Settings); Hubitat stores settings by name, so the page a setting is on doesn't change its key. Read at runtime as `settings.<name>` or just `<name>`.
 
 | Setting             | Type                    | Purpose                                                                                                                                                                                                                                                         |
 | ------------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -18,7 +18,7 @@ Configured via the app's preferences page. Read at runtime as `settings.<name>` 
 | `dynamicPolling`    | bool                    | If true, poll faster while any member is in transit. Only engages when `pollFreq > dynamicPollFreq`                                                                                                                                                             |
 | `dynamicPollFreq`   | enum                    | Poll interval while a member is in transit: `5`/`10`/`20`/`30`                                                                                                                                                                                                  |
 | `parkedClamp`       | bool                    | Early Parked Detection (default off): show `inTransit` false after 240 s without new data at under 3.5 mph, and show a start only on a fix at 1 mph or more (3.5 mph after it parked the phone). Each device can override it |
-| `timingStats`       | bool                    | Collect Timing Stats (default off): runs, total, average and max ms per main function, shown in the Logging section. Memory only (the app's and each driver's `TIMING` map); includes reply outcomes, fast-tick reschedule, Life360 wait and driver tile/history rows; cleared on reboot, uninstall, or when turned off |
+| `timingStats`       | bool                    | Collect Timing Stats (default off): runs, total, average and max ms per main function, shown under Advanced Settings → Troubleshooting. Memory only (the app's and each driver's `TIMING` map); includes reply outcomes, fast-tick reschedule, Life360 wait and driver tile/history rows; cleared on reboot, uninstall, or when turned off |
 | `notifyTokenExpiry` | bool                    | Master switch for token-expiry alerts (default on). When off, the device picker + repeat-reminder inputs are hidden and no alerts fire                                                                                                                          |
 | `notifyDevices`     | capability.notification | Devices notified on access-token failure (shown only when `notifyTokenExpiry` is on)                                                                                                                                                                            |
 | `notifyRepeatHours` | enum                    | Repeat the token-expiry reminder every `never`/`2`/`6`/`12`/`24`/`48` h (shown only when at least one notify device is set)                                                                                                                                     |
@@ -31,6 +31,14 @@ Configured via the app's preferences page. Read at runtime as `settings.<name>` 
 | `logShowMapsLink`   | bool                    | Include a Google Maps link in the "member moved" info log (default on)                                                                                                                                                                                          |
 | `logUnits`          | enum                    | Units for speed/distance in logs and device attributes: `"life360"` (follow account pref), `"hubitat"` (hub °F/°C), `"imperial"`, `"metric"`. Applies to every device whose own `unitOverride` is `"life360"`; a device set to anything else keeps its own choice (the app's help text overstates this) |
 | `forceUpdateMember` | enum (transient)        | Member targeted by the Force Update button. Fire-once — cleared (`app.removeSetting`) immediately after the request is sent, so the dropdown resets to blank                                                                                                    |
+| `placeAlertsEnabled` | bool                  | Place Alerts on/off (default off). Turning it off and pressing Done clears `placesIn-*` and `placePending-*` |
+| `placeAlertPlaces`  | enum (multi)            | Place IDs to alert on (from `state.places`, Home included)                                                                                            |
+| `placeAlertMembers` | enum (multi)            | Member IDs to alert on (from the members tracked in `users`)                                                                                         |
+| `placeAlertWhen`    | enum                    | `both` (default), `arrive` or `leave`                                                                                                                 |
+| `placeAlertDevices` | capability.notification | Devices that get Place Alerts (separate from `notifyDevices`)                                                                                         |
+| `placeArriveMsg` / `placeLeaveMsg` | text     | Message templates; `%name%` (first name), `%place%`, `%time%`. Defaults `%name% arrived at %place%` / `%name% left %place%`                          |
+| `placeAlertShortStop` | enum                  | Ignore Short Stops, minutes (`0` off, default `2`): an arrive waits this long and leaving within it cancels both alerts. Lasts at least one poll interval + 30 s |
+| `placeAlertShortTrip` | enum                  | Ignore Short Trips, minutes (`0` off, default `2`): a leave waits this long and a return within it cancels both alerts. Lasts at least one poll interval + 30 s                               |
 
 ---
 
@@ -43,7 +51,7 @@ Persisted via `state.<name>`. Reset on Hubitat reboot only if explicitly cleared
 | Variable      | Type   | Set by                        | Notes                                                                                                                                                                                                                                                                                          |
 | ------------- | ------ | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `circles`     | List   | `fetchCircles()`              | Response from `/v4/circles` for the circle picker                                                                                                                                                                                                                                              |
-| `places`      | List   | `fetchPlaces()`               | Response from `/v3/circles/<id>/places` for the HOME picker                                                                                                                                                                                                                                    |
+| `places`      | List   | `fetchPlaces()` (v3); Place Alerts' `refreshPlacesFromV6()` / `handlePlacesResponse` (v6) | `/circles/<id>/places` for the HOME picker and Place Alerts; v6 includes places v3 leaves out, stored in the v3 shape                                                                                                                                                                                                                                    |
 | `members`     | List   | `fetchMembers()`              | **Trimmed** to `[id, firstName, lastName, issues.disconnected]` per member, sorted by id. See APP_SPEC §4.2 |
 | `accessToken` | String | `createAccessToken()` (OAuth) | Token used for the `/view` map endpoint URL                                                                                                                                                                                                                                                    |
 
@@ -86,14 +94,24 @@ Persisted via `state.<name>`. Reset on Hubitat reboot only if explicitly cleared
 | `locTs-<memberId>` | Long | MEMORY-ONLY (`RUNTIME` map), not in `state` — `handleMemberLocationResponse` | Last location timestamp Life360 sent; used only by the debug `FALSE POSITIVE` line. Removed by `cleanupMemberState()` and `uninstalled()` |
 | `lastFetch-<memberId>` | Long | MEMORY-ONLY (`RUNTIME` map), not in `state` — `handleFastTimer` | When the fast timer last polled this member; a slow tick skips a member the fast timer polled within two fast intervals. Removed by `cleanupMemberState()` and `uninstalled()` |
 
+### Place Alerts
+
+| Variable                 | Type | Set by | Notes |
+| ------------------------ | ---- | ------ | ----- |
+| `placesIn-<memberId>`    | Map  | `checkPlaceAlerts()` on each changed location | placeId -> ms the member entered, for every place (not only watched ones), so adding a place or member to the watch lists sends nothing. Absent until the member's first fix with Place Alerts on, which is recorded without alerts. Removed by `cleanupMemberState` and by `clearPlaceAlertState()` (Done with Place Alerts off) |
+| `placePending-<memberId>` | Map | `changePlace()` | placeId -> `[arrived, due, at]`, alerts waiting out Ignore Short Stops or Ignore Short Trips. The opposite move drops an entry (no alerts); `flushPlaceAlerts` sends due ones. Removed with `placesIn-` |
+| `placeAlertLog`          | List | `sendPlaceAlert()` | Last 5 alerts `[ms, text]` for the Status section |
+
 ### UI one-shot status (button results)
 
-Each `*Status` holds an HTML result string; the paired `*StatusPending` flag survives the single page re-render after the button press, then `mainPage()` clears the status on the next open.
+Each `*Status` holds an HTML result string; the paired `*StatusPending` flag survives the single page re-render after the button press, then `consumeButtonResults()` (called first by every page) clears the status on the next open.
 
 | Variable                                         | Type             | Set by                                                                    | Notes                                                 |
 | ------------------------------------------------ | ---------------- | ------------------------------------------------------------------------- | ----------------------------------------------------- |
 | `tokenStatus` / `tokenStatusPending`             | String / Boolean | `checkToken()` (Check Token button)                                       | Token-validity result shown under STEP 1              |
-| `forceUpdateStatus` / `forceUpdateStatusPending` | String / Boolean | `forceMemberUpdate()` / `handleForceUpdateResponse` (Force Update button) | Force-update result shown in the Force Update section |
+| `forceUpdateStatus` / `forceUpdateStatusPending` | String / Boolean | `forceMemberUpdate()` / `handleForceUpdateResponse` (Force Update button) | Force-update result shown under Advanced Settings → Troubleshooting |
+| `placeAlertTestStatus` / `placeAlertTestStatusPending` | String / Boolean | `sendTestPlaceAlert()` (Send Test Alert button) | Test result shown in Place Alerts > Status |
+| `placesRefreshStatus` / `placesRefreshStatusPending` | String / Boolean | `refreshPlacesFromV6()` (Refresh Places button on Place Alerts) | Refresh result shown under Place Alerts > What to Watch |
 
 ### Error / health
 
@@ -103,7 +121,7 @@ Each `*Status` holds an HTML result string; the paired `*StatusPending` flag sur
 | `tokenLikelyExpired` | Boolean | `handleException` / `handleMemberLocationResponse` on 401/403 ×3 | `handleTokenProbeResponse` on 200 (auto-recovery), `updated()` | When true, polling slows to 5 min and each tick probes `/users/me`; a 200 auto-recovers (APP_SPEC §5). |
 | `rateLimitedUntilMs` | Long    | `handleException` / `handleMemberLocationResponse` on 429        | 200-OK response, Done (`updated()`), or expiry                 | Honors `Retry-After`; polling skipped until this time                                                                                                                                                                                                                                       |
 | `watchdogWarned`     | Boolean | `handleSlowTimer` watchdog (rising edge)                         | 200/304 success, `resetWatchdog()`                                                | Prevents the "no successful update" warning from spamming every tick                                                                                                                                                                                                                        |
-| `message`            | String  | various error paths                                              | `markFetchSuccess`, `fetchCircles`/`fetchPlaces` 200, non-periodic `fetchMembers` 200, token probe 200, `updated()`; `resetWatchdog()` clears only a `WATCHDOG` banner. The periodic roster refresh never touches it | Red banner shown on the app's main page                                                                                                                                                                                                                                                     |
+| `message`            | String  | various error paths                                              | `markFetchSuccess`, `fetchCircles`/`fetchPlaces` 200, non-periodic `fetchMembers` 200, token probe 200, `updated()`; `resetWatchdog()` clears only a `WATCHDOG` banner. The periodic roster refresh never touches it | Red banner shown on the app's main and Setup pages                                                                                                                                                                                                                                                     |
 | `placesEmptyWarned`  | Boolean | `notifyChildDevice` (rising edge)                                | `fetchPlaces()` success                                        | Prevents the "state.places is empty" error from spamming every tick while places are missing                                                                                                                                                                                                |
 
 ---
@@ -115,6 +133,7 @@ Each `*Status` holds an HTML result string; the paired `*StatusPending` flag sur
 | `handleSlowTimer`         | `0/<baseSecs> * * * * ? *` (sub-minute) or `0 */<min> * * * ? *`   | `scheduleSlowTimer()`                    | Each tick: watchdog, roster refresh (APP_SPEC §4.2), then `fetchLocations(true)` (or the `/users/me` probe when `tokenLikelyExpired`) |
 | `handleFastTimer`         | `0/<dynamicPollFreq> * * * * ? *` while anyone is in transit       | `ensureFastTimer()`                      | One shared fast poll of every member in transit (APP_SPEC §4.3); unschedules itself when nobody is moving, or on `scheduleSlowTimer()` |
 | `sendTokenExpiryReminder` | one-shot `runIn(<notifyRepeatHours>h)`, self-rescheduling          | `scheduleTokenExpiryReminder()`          | Repeats the token-expiry notification while `tokenLikelyExpired` stays true; chain stops once the token is refreshed or `notifyRepeatHours = never`                                                                                                                        |
+| `flushPlaceAlerts`        | one-shot `runIn` at the earliest `placePending-*` due time          | `schedulePlaceFlush()` (also re-armed by `scheduleSlowTimer()`) | Sends Place Alerts whose Ignore Short Stops / Short Trips wait is over |
 
 `baseSecs` = `pollFreq`, forced to 300 when `tokenLikelyExpired`.
 
