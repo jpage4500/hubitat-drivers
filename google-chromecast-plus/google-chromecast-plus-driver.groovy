@@ -65,6 +65,11 @@ import java.util.concurrent.atomic.AtomicInteger
 @Field static final Map lastMedia = new ConcurrentHashMap() // device.id -> last logged now-playing summary (debug-log dedup; @Field so a scheduled-job state write can't clobber it)
 @Field static final Map reqId   = new ConcurrentHashMap() // device.id -> AtomicInteger request-id counter; atomic because parse() and the scheduled poll allocate ids concurrently (a plain state.requestId++ raced -> duplicate ids)
 @Field static final Map priorApp = new ConcurrentHashMap() // device.id -> what was playing right before we launched the DMR over it (see capturePriorApp); written by the command thread, read by parse() -> can't live in state
+@Field static final Map imageSess = new ConcurrentHashMap() // device.id -> showImage bookkeeping [url, secs, shown, armed, restoreVol, imageVol, mediaSessionId, sessionId, loadSent, loadReqId, timedOut, pendingRestore, prevUrl]; written from parse() as well as the command thread, so it can't live in state (a scheduled-job write-back could reset "armed" and the periodic status polls would keep pushing the timeout out). See showImage.
+@Field static final Integer IMAGE_SEND_CHECK_SEC = 6   // how long after showImage its LOAD should have gone out (a cold launch takes ~2 s)
+@Field static final Integer IMAGE_SEND_CHECKS = 5      // checks before giving up on an image whose LOAD never went out
+@Field static final Map ttsLoadReq = new ConcurrentHashMap() // device.id -> requestId of the current announcement's LOAD (0 = announcement started, LOAD not sent yet); lets handleMediaError ignore errors for any other LOAD
+@Field static final Map ttsSlot = new ConcurrentHashMap() // device.id -> which of the two File Manager TTS files (0/1) was written last (see localTtsUrl)
 @Field static final Integer MAX_MISSED_STATUS = 3   // unanswered receiver polls before we treat the socket as a zombie
 @Field static final Long RECV_RECONNECT_MS = 120000L // re-assert the receiver-0 virtual connection this often
 // A command sent while the device can't be reached (a Cast group mid-move to another speaker, a speaker briefly off
@@ -93,6 +98,9 @@ metadata {
         command "disconnect"
         command "launchApp", [[name: "App ID*", type: "STRING", description: "Cast app id, e.g. CC1AD845"]]
         command "stopApp"
+        command "showImage", [[name: "Image URL*", type: "STRING", description: "http(s) URL of an image (.jpg/.png/.gif/.webp/.bmp; no extension = sent as JPEG, e.g. a camera snapshot URL)"],
+                              [name: "Seconds", type: "NUMBER", description: "How long to show it, then close the cast session (blank or 0 = leave it up; fractions round up)"],
+                              [name: "Volume", type: "NUMBER", description: "Volume (0-100) for the cast start sound; the previous volume is restored when the image session ends (blank = leave volume alone)"]]
 
         // -- now-playing / status (child mode) --
         attribute "connectionStatus", "string"   // sticky reachability: online / offline (idle until first connect; disconnected = manual)
@@ -121,6 +129,7 @@ metadata {
         input name: "keepAlive", type: "bool", title: "Real-time updates", description: "Keeps a persistent connection to the device. Turn OFF to poll on-demand (quieter, higher latency)", defaultValue: true
         input name: "ttsVolume", type: "number", title: "Announcement volume (0-100, blank = leave current)", description: "NOTE: this sets the volumne on every TTS request. For more fine-grained control, leave this blank and call the Play Text with volume argument command instead", required: false, range: "0..100"
         input name: "leadInDelay", type: "decimal", title: "Lead-in delay (seconds, e.g. 0.5; 0 = none)", description: "Prepends a silent pause to TTS announcements to prevent clipping on slow-to-wake devices", defaultValue: 0, range: "0..5"
+        input name: "ttsFromFiles", type: "bool", title: "Play announcements from File Manager", description: "Turn ON if short announcements are silent on this device (seen on the 2025 Google Home Speaker). Copies each announcement to the hub's File Manager and plays it from there, which adds a small delay", defaultValue: false
         input name: "stopAfterTts", type: "bool", title: "Stop after TTS is complete", description: "When an announcement ends, close the cast session so the device returns to its default state", defaultValue: false
         // debug logging is a single toggle in the app (broadcast as state.debug); no per-device switch
     }
@@ -177,6 +186,7 @@ def installed() {
 def updated() {
     logDebug("updated")
     unschedule()
+    if (!settings.ttsFromFiles) deleteTtsFiles()
     // reconnect cleanly if settings/IP changed
     closeSocket()
     initialize()
@@ -185,6 +195,7 @@ def updated() {
 def uninstalled() {
     unschedule()
     closeSocket()
+    deleteTtsFiles()
     String key = device.id as String
     rxBuf.remove(key)
     lastRx.remove(key)
@@ -193,6 +204,9 @@ def uninstalled() {
     lastMedia.remove(key)
     reqId.remove(key)
     priorApp.remove(key)
+    imageSess.remove(key)
+    ttsLoadReq.remove(key)
+    ttsSlot.remove(key)
     pending.remove("${device.id}:getStatus")
 }
 
@@ -205,6 +219,12 @@ def initialize() {
     List held = heldActions()
     state.pendingActions = held
     if (held) logInfo "initialize: ${held.size()} held command(s) will run when ${getIp()}:${getPort()} answers"
+    imageQueueDropped()                               // a showImage still queued is gone with the queue
+    Map img = imageSess[device.id as String]
+    if (img?.shown) {
+        img.armed = false                             // updated() unscheduled its timeout: re-arm on the next MEDIA_STATUS
+        if (img.timedOut && img.restoreVol != null) runIn(5, "restoreImageVolume")   // ...and the restore fallback
+    }
     state.ttsActive = false                           // clear any TTS flags stuck on from a dropped session
     rxBuf[device.id as String] = ""
     sendEventIfChanged("connectionStatus", "idle")
@@ -290,9 +310,217 @@ def unmute()       { setMute(false) }
 
 // -- app control --
 def launchApp(appId) { logInfo "launchApp: ${appId}"; enqueue([type: "launch", stage: "receiver", appId: appId]) }
+// show a still image on a cast display, then close the session after `seconds` (0/blank = leave it up; fractions
+// round up). The countdown starts when the display reports the image is showing (launching the receiver + loading
+// takes a few seconds), not when the command runs. A new showImage replaces the picture and restarts the timer. The
+// timeout only stops the session if the media session it loaded is still the current one - if something else was
+// cast meanwhile, it is left alone. The URL needs no extension (camera snapshot URLs usually have none): anything
+// that isn't recognisably another image type is sent as image/jpeg.
+//
+// volume (optional): set before the receiver launches, so the cast start sound plays at that level. When it differs
+// from the current volume, the volume from before the first showImage is restored once the image session ends
+// (timeout STOP, the session closing any other way, a failed load, or the queue being dropped). A showImage on top of
+// one still showing keeps that original volume as the one to restore. An announcement or track cast over the image
+// takes over the restore (see handOverImageVolume).
+def showImage(url, seconds = null, volume = null) {
+    String u = url as String
+    if (isEmpty(u)) return
+    BigDecimal sd = ("${seconds ?: ''}".trim() ? (seconds as BigDecimal) : 0)
+    Integer secs = (sd > 0 ? (Math.ceil(sd.doubleValue()) as Integer) : 0)
+    Integer vol = (volume != null && "${volume}".trim() != "") ? Math.max(0, Math.min(100, (volume as BigDecimal).intValue())) : null
+    logInfo "showImage: ${u}${secs > 0 ? " for ${secs}s" : ""}${vol != null ? ", volume ${vol}" : ""}"
+    unschedule("imageTimeout")
+    unschedule("restoreImageVolume")
+    unschedule("imageSendCheck")
+    String key = device.id as String
+    def cur = device.currentValue("volume")
+    boolean volChange = (vol != null && (cur == null || (cur as Integer) != vol))
+    // keep the original volume from the first of back-to-back calls; only record one when this call changes it
+    // (a no-op restore SET_VOLUME still makes the device beep)
+    Integer restoreVol = (Integer) imageSess[key]?.restoreVol
+    if (restoreVol == null && volChange && cur != null) restoreVol = cur as Integer
+    // the level this image set (kept from an earlier call when this one sets none) - see imageQueueDropped
+    Integer imageVol = (vol != null) ? vol : (Integer) imageSess[key]?.imageVol
+    // a timed picture this one replaces: its timer is gone, so if this one fails, stopFailedImage closes that one too
+    Map prev = imageSess[key]
+    String prevUrl = (prev && ((prev.secs ?: 0) > 0 || prev.timedOut)) ? prev.url : null
+    if (secs > 0 || restoreVol != null) imageSess[key] = [url: u, secs: secs, shown: false, armed: false, restoreVol: restoreVol, imageVol: imageVol, prevUrl: prevUrl]
+    else imageSess.remove(key)
+    // receiver-stage action: pump() runs it at READY, before ensureApp launches the media receiver (= the beep)
+    if (volChange) setDeviceVolume(vol)
+    String ctype = inferContentType(u)
+    playMedia(u, null, null, null, "none", (ctype.startsWith("image/") ? ctype : "image/jpeg"), true)
+    if (imageSess[key]) runIn(IMAGE_SEND_CHECK_SEC, "imageSendCheck", [data: [url: u, check: 1]])
+}
+
+// put back the volume showImage replaced. Idempotent: only the first caller (session-end status or the post-STOP
+// fallback) does anything.
+def restoreImageVolume() {
+    Map s = imageSess.remove(device.id as String)
+    if (s?.restoreVol == null) return
+    logInfo "showImage: restoring volume ${s.restoreVol}"
+    setDeviceVolume(s.restoreVol as Integer)
+}
+
+// called from handleMediaStatus: the receiver reported our image -> remember the media session it was loaded on (what
+// the timeout checks) and start the countdown. Re-arms after initialize() (a preferences save unschedules the job).
+// The media session is learned only from the MEDIA_STATUS that answers this image's own LOAD (same requestId): URL
+// matching misfires because the doorbell re-sends the same URL, and on a quick double press both LOADs go out before
+// any status comes back, so the outgoing picture's PAUSED would be taken for the new one. Only PLAYING/PAUSED on that
+// session count as on screen (a displayed image reports PAUSED; the loading statuses are IDLE/BUFFERING, including
+// the one just before a LOAD_FAILED). Called for every MEDIA_STATUS; later ones are unsolicited (requestId 0).
+private void noteImageShowing(String playerState, msid, rid) {
+    Map s = imageSess[device.id as String]
+    if (!s || s.pendingRestore || msid == null) return
+    if (!s.shown) {
+        if (!s.loadSent) return
+        if (rid != null && s.loadReqId != null && (rid as Integer) == (s.loadReqId as Integer)) s.mediaSessionId = msid
+        if (s.mediaSessionId == null || msid != s.mediaSessionId) return
+        if (!(playerState in ["PLAYING", "PAUSED"])) return
+        s.shown = true
+        s.sessionId = state.sessionId
+    } else if (msid != s.mediaSessionId) {
+        return
+    }
+    if ((s.secs ?: 0) > 0 && !s.armed) {
+        s.armed = true
+        logDebug "showImage: image is showing, closing in ${s.secs}s"
+        // the job carries what it needs: after a hub reboot the @Field map is empty but the scheduled job survives
+        runIn(s.secs as Integer, "imageTimeout", [data: [url: s.url, mediaSessionId: s.mediaSessionId, sessionId: s.sessionId, restoreVol: s.restoreVol]])
+    }
+}
+
+def imageTimeout(Map data = null) {
+    String key = device.id as String
+    Map s = imageSess[key]
+    if (!s && data?.url) {
+        // hub rebooted since the countdown started: rebuild the entry from the job's data
+        s = [url: data.url, secs: 0, shown: true, armed: true, restoreVol: data.restoreVol,
+             mediaSessionId: data.mediaSessionId, sessionId: data.sessionId]
+        imageSess[key] = s
+    }
+    if (!s?.shown) return
+    s.secs = 0      // countdown done; the entry stays only to drive the volume restore at session end
+    s.timedOut = true
+    logDebug "imageTimeout: ${s.url}"
+    enqueue([type: "stopImage", stage: "receiver", url: s.url, mediaSessionId: s.mediaSessionId, sessionId: s.sessionId])
+    if (s.restoreVol != null) runIn(5, "restoreImageVolume")   // fallback in case no session-end RECEIVER_STATUS arrives
+    else imageSess.remove(key)
+}
+
+// the image session is over (receiver idle, or another app took the display): put the volume back
+private void imageSessionEnded() {
+    String key = device.id as String
+    Map s = imageSess[key]
+    if (!s?.shown || s.pendingRestore) return
+    unschedule("imageTimeout")
+    if (s.restoreVol != null) runIn(1, "restoreImageVolume")   // short delay so it lands after the session teardown
+    else imageSess.remove(key)
+}
+
+// A timed picture that never showed: close the cast session too. Otherwise the display sits on the blank cast screen
+// until the receiver exits (~5 min), and a camera that answers late puts up a picture with no timer. Only while it is
+// still the session the picture was loaded on (never-sent pictures have none) and nothing else is on screen in it.
+private void stopFailedImage(Map s) {
+    if (!((s?.secs ?: 0) > 0) || state.appId != APP_DMR || !state.sessionId) return
+    if (s.sessionId && s.sessionId != state.sessionId) return
+    String cur = device.currentValue("mediaContentId") as String
+    boolean active = device.currentValue("playbackStatus") in ["PLAYING", "PAUSED", "BUFFERING"]
+    if (active && !isEmpty(cur) && cur != NO_MEDIA && cur != s.url && cur != s.prevUrl) return
+    sendReceiverStop(state.sessionId)
+}
+
+// the image's LOAD failed: nothing will ever show, so restore the volume now. Only a LOAD_FAILED answering this image's
+// own LOAD counts: LOAD_CANCELLED / INVALID_REQUEST, or an error for an earlier LOAD, arrive when a second showImage
+// replaces a first one still loading (a quick double doorbell press), and must not cancel the new image's countdown.
+private void imageLoadFailed(Map p) {
+    Map s = imageSess[device.id as String]
+    if (!s || s.shown || s.pendingRestore) return
+    if (p?.type != "LOAD_FAILED" || s.loadReqId == null || (p.requestId as Integer) != (s.loadReqId as Integer)) return
+    logWarn "showImage: ${s.url} failed to load"
+    unschedule("imageTimeout")
+    stopFailedImage(s)
+    restoreImageVolume()
+}
+
+// the image's LOAD got no answer at all (seen on a Nest Hub with an unreachable host): treat it like a failed load.
+// Keyed on the LOAD's requestId so it never touches a newer showImage.
+def imageLoadWatchdog(Map data = null) {
+    Map s = imageSess[device.id as String]
+    if (!s || s.shown || s.pendingRestore || data?.reqId == null || (s.loadReqId as Integer) != (data.reqId as Integer)) return
+    logWarn "showImage: ${s.url} still not showing 20s after loading - giving up"
+    unschedule("imageTimeout")
+    stopFailedImage(s)
+    restoreImageVolume()
+}
+
+// the image's LOAD never went out. pendingActions and conn live in state, so a parse() that overlaps showImage (the
+// SET_VOLUME reply arrives while the command is still running) can write back its older copy and lose the queued LOAD:
+// the DMR launches, nothing is loaded, and it sits on its idle screen until it exits ~5 min later. Once loadSent is set
+// this does nothing, so a normal image never gets past the first line. Re-queues a lost LOAD once.
+def imageSendCheck(Map data = null) {
+    Map s = imageSess[device.id as String]
+    if (!s || s.shown || s.loadSent || s.pendingRestore || s.url != data?.url) return
+    Integer check = (data?.check ?: 1) as Integer
+    boolean queued = (state.pendingActions ?: []).any { it.type == "media" && it.image && it.url == s.url }
+    String conn = state.conn ?: "IDLE"
+    if (queued) {
+        // still connecting: the existing queue handling owns it (a drop goes through imageQueueDropped)
+        if (conn in ["IDLE", "CONNECTING", "TP_CONNECTING"]) {
+            if (check < IMAGE_SEND_CHECKS) runIn(IMAGE_SEND_CHECK_SEC, "imageSendCheck", [data: [url: s.url, check: check + 1]])
+            return
+        }
+        if (check >= IMAGE_SEND_CHECKS) {
+            logWarn "showImage: ${s.url} was never sent to the display - giving up"
+            state.pendingActions = (state.pendingActions ?: []).findAll { !(it.type == "media" && it.image && it.url == s.url) }
+            unschedule("imageTimeout")
+            stopFailedImage(s)
+            restoreImageVolume()
+            return
+        }
+        if (conn in ["READY", "APP_CONNECTED"]) pump()
+    } else {
+        if (s.loadRetried) {
+            logWarn "showImage: ${s.url} was never sent to the display - giving up"
+            unschedule("imageTimeout")
+            stopFailedImage(s)
+            restoreImageVolume()
+            return
+        }
+        s.loadRetried = true
+        logWarn "showImage: ${s.url} was not sent to the display - retrying"
+        String ctype = inferContentType(s.url as String)
+        playMedia(s.url as String, null, null, null, "none", (ctype.startsWith("image/") ? ctype : "image/jpeg"), true)
+    }
+    runIn(IMAGE_SEND_CHECK_SEC, "imageSendCheck", [data: [url: s.url, check: check + 1]])
+}
+
+// queued actions were dropped (offline / disconnect / initialize). If the image hadn't shown yet we can't tell whether
+// its SET_VOLUME went out, so on the next receiver status put the original volume back only if the device still reports
+// the image's own level - a setVolume (or a change on the device) made in between is left alone.
+private void imageQueueDropped() {
+    String key = device.id as String
+    Map s = imageSess[key]
+    if (!s || s.shown) return
+    unschedule("imageTimeout")
+    unschedule("restoreImageVolume")
+    if (s.restoreVol != null && s.imageVol != null) imageSess[key] = [pendingRestore: true, restoreVol: s.restoreVol, imageVol: s.imageVol]
+    else imageSess.remove(key)
+}
+
+// an announcement or track is replacing the image: the image's timer and volume restore must not run in the middle of
+// it. Returns the image's original volume (or null) for the caller to restore at the right time; the entry is dropped.
+private Integer handOverImageVolume() {
+    Map s = imageSess.remove(device.id as String)
+    if (!s) return null
+    unschedule("imageTimeout")
+    unschedule("restoreImageVolume")
+    return (Integer) s.restoreVol
+}
+
 def stopApp()        { logInfo "stopApp"; if (state.sessionId) sendReceiverStop(state.sessionId) }
 def reconnect()      { logInfo "reconnect"; closeSocket(); runIn(1, "connect") }
-def disconnect()     { logInfo "disconnect"; state.pendingActions = []; closeSocket(); sendEventIfChanged("connectionStatus", "disconnected") }
+def disconnect()     { logInfo "disconnect"; state.pendingActions = []; imageQueueDropped(); closeSocket(); sendEventIfChanged("connectionStatus", "disconnected") }
 
 // ============================================================================
 // CHILD mode: high-level actions
@@ -304,15 +532,88 @@ private void announce(String text, volume, String mode, String voice = null) {
     String ttsText = withLeadIn(unescapeSsml(text))
     Map tts = voice ? textToSpeech(ttsText, voice) : textToSpeech(ttsText)
     if (!tts?.uri) { logError "announce: textToSpeech returned no uri for '${text}'"; return }
-    enqueue([type: "announce", stage: "app", url: tts.uri, dur: (tts.duration ?: 0),
+    String url = settings.ttsFromFiles ? localTtsUrl(tts.uri as String) : tts.uri
+    enqueue([type: "announce", stage: "app", url: url, dur: (tts.duration ?: 0),
              volume: (volume != null ? volume : ttsVolume), mode: mode, title: "Announcement"])
 }
 
-private void playMedia(String url, String title, String subtitle, volume, String mode) {
+// "Play announcements from File Manager" (opt-in, per device): copy the TTS clip into File Manager and return its
+// /local/ URL. The hub reportedly answers a plain GET for /tts/ with 206 Partial Content, and the 2025 Google Home
+// Speaker drops short clips (about 1.2s and under) served that way; the same bytes from /local/ (200 OK) play fine.
+// Two files per device, used in turn, so a back-to-back announcement doesn't overwrite the clip the speaker may still
+// be fetching. ?v= makes every URL unique, so a reused file name can't replay a cached clip.
+// Any failure falls back to the original URL - an announcement is never lost to the copy step.
+private String localTtsUrl(String ttsUrl) {
+    int idx = ttsUrl.indexOf("/tts/")
+    if (idx < 0) { logDebug("localTtsUrl: not a hub /tts/ url, playing as is: ${ttsUrl}"); return ttsUrl }
+    try {
+        byte[] bytes = null
+        httpGet([uri: ttsUrl, contentType: "application/octet-stream", timeout: 5]) { resp -> bytes = readResponseBytes(resp.data) }
+        if (!bytes) { logWarn "localTtsUrl: ${ttsUrl} returned no audio - playing it directly"; return ttsUrl }
+        String key = device.id as String
+        Integer slot = (ttsSlot[key] == 0) ? 1 : 0
+        String fileName = ttsFileName(slot)
+        state.ttsFiles = true               // set before the write, so cleanup covers a write that half-succeeded
+        if (!uploadTtsFile(fileName, bytes)) return ttsUrl
+        ttsSlot[key] = slot
+        String url = "${ttsUrl.substring(0, idx)}/local/${fileName}?v=${now()}"
+        logDebug("localTtsUrl: ${bytes.length} bytes -> ${url}")
+        return url
+    } catch (Exception ex) {
+        logWarn "localTtsUrl: couldn't copy ${ttsUrl} to File Manager (${ex.message}) - playing it directly"
+        return ttsUrl
+    }
+}
+
+// binary response body -> byte[]. Normally a stream; a String (if the hub decoded it as text) must go back through
+// ISO-8859-1 or the audio is corrupted. The sandbox blocks InputStream/getClass checks, hence the duck typing.
+private byte[] readResponseBytes(data) {
+    if (data == null) return null
+    if (data instanceof String) return data.getBytes("ISO-8859-1")
+    ByteArrayOutputStream bos = new ByteArrayOutputStream()
+    byte[] buf = new byte[8192]
+    int n = data.read(buf)
+    while (n != -1) {
+        bos.write(buf, 0, n)
+        n = data.read(buf)
+    }
+    return bos.toByteArray()
+}
+
+private String ttsFileName(Integer slot) { return "chromecast-tts-${device.id}-${slot}.mp3" }
+
+// uploadHubFile can throw a transient AccessDeniedException, so retry briefly
+private boolean uploadTtsFile(String fileName, byte[] bytes) {
+    String error = null
+    for (int i = 1; i <= 3; i++) {
+        try {
+            uploadHubFile(fileName, bytes)
+            return true
+        } catch (Exception ex) {
+            error = ex.message
+            if (i < 3) pauseExecution(250)
+        }
+    }
+    logWarn "uploadTtsFile: couldn't write ${fileName} (${error}) - playing the announcement directly"
+    return false
+}
+
+// remove this device's File Manager clips (setting turned off, or device removed)
+private void deleteTtsFiles() {
+    if (!state.ttsFiles) return
+    [0, 1].each { slot ->
+        try { deleteHubFile(ttsFileName(slot)) }
+        catch (Exception ex) { logDebug("deleteTtsFiles: ${ttsFileName(slot)}: ${ex.message}") }
+    }
+    state.remove("ttsFiles")
+}
+
+// contentType: null = infer from the URL extension; image = this LOAD is a showImage (no image hand-over in startMedia)
+private void playMedia(String url, String title, String subtitle, volume, String mode, String contentType = null, boolean image = false) {
     if (isEmpty(url)) return
     logInfo "playMedia: ${url} (mode=${mode ?: "none"}${volume != null ? ", volume=${volume}" : ""})"
     enqueue([type: "media", stage: "app", url: url, title: title, subtitle: subtitle,
-             volume: volume, mode: mode ?: "none"])
+             volume: volume, mode: mode ?: "none", contentType: contentType, image: image])
 }
 
 private void setDeviceVolume(vol) {
@@ -382,6 +683,16 @@ private void runAction(Map a) {
         case "setVolumePre": sendSetVolume([level: a.level]); break
         case "announce":  startAnnounce(a); break
         case "media":     startMedia(a); break
+        case "stopImage":
+            // match on the receiver + media session the image was loaded on, not the mediaContentId attribute (that is
+            // blanked on any IDLE status, which some receivers report for a still image). Any later LOAD gets a new
+            // mediaSessionId. After an on-demand reconnect the mediaSessionId isn't known yet -> fall back to the URL.
+            String cur = device.currentValue("mediaContentId") as String
+            boolean sameSession = (state.appId == APP_DMR && state.sessionId && state.sessionId == a.sessionId)
+            boolean sameMedia = (state.mediaSessionId != null) ? (state.mediaSessionId == a.mediaSessionId) : (cur == a.url || isEmpty(cur) || cur == NO_MEDIA)
+            if (sameSession && sameMedia) sendReceiverStop(state.sessionId)
+            else logDebug "imageTimeout: not stopping - the image is no longer showing (now ${cur ?: 'nothing'}, app=${state.appId ?: 'none'})"
+            break
     }
 }
 
@@ -392,6 +703,7 @@ private void startAnnounce(Map a) {
     Map prior = takePriorApp()          // always consume it: it describes the app THIS action evicted, nothing later
     if (a.mode in ["restore", "resume"]) snapshotForRestore(prior)
     logDebug "TTS: begin (conn=${state.conn}, transport=${state.transportId ? 'set' : 'none'}, mode=${a.mode})"
+    ttsLoadReq[device.id as String] = 0     // before ttsActive: an error arriving from here on isn't ours until our LOAD is out
     state.ttsActive = true
     state.ttsStarted = false
     state.ttsMode = a.mode
@@ -400,6 +712,17 @@ private void startAnnounce(Map a) {
     state.ttsTitle = a.title ?: "Announcement"
     state.ttsDur = (a.dur ?: 0)
     state.ttsVolumeApplied = false
+    // announcing over a showImage that changed the volume: the announcement takes over that restore, so only one
+    // restore runs (the image's own would fire mid-speech and the announcement would then "restore" the image level)
+    Integer imgVol = handOverImageVolume()
+    if (imgVol != null) {
+        if (a.mode in ["restore", "resume"]) state.ttsRestore = ((state.ttsRestore ?: [:]) as Map) + [volume: imgVol]
+        if (a.volume == null) {
+            // no volume of its own: speak at the level from before the image, not at the image's
+            sendSetVolume([level: imgVol / 100.0d])
+            sendEventIfChanged("volume", imgVol)
+        }
+    }
     if (a.volume != null) {
         sendSetVolume([level: (Math.max(0, Math.min(100, (a.volume as Integer))) / 100.0d)])
         state.ttsVolumeApplied = true   // only then does finishTts have a real level to restore - see finishTts
@@ -414,7 +737,9 @@ def loadTtsNow() {
     if (!state.ttsActive) return
     state.ttsPhase = "tts"
     state.ttsStarted = false
-    sendMediaLoad(state.ttsUrl, state.ttsTitle ?: "Announcement", null, null)
+    Integer reqId = nextRequestId()
+    ttsLoadReq[device.id as String] = reqId     // set before the send, so a quick error can be matched to it
+    sendMediaLoad(state.ttsUrl, state.ttsTitle ?: "Announcement", null, null, 0, null, reqId)
     runIn(5, "ttsStartCheck")   // warn if the speaker never reports this audio PLAYING (stale/dropped session)
     if ((state.ttsDur ?: 0) > 0) runIn((Math.ceil((state.ttsDur as BigDecimal).doubleValue()) as Integer) + 3, "ttsTimeoutRestore")
 }
@@ -429,12 +754,45 @@ def ttsStartCheck() {
 }
 
 
+// A showImage loading over an announcement that changed the volume ends that announcement, and with it the
+// announcement's own restore. The image takes it over: when it ends, the volume goes back to the level from before the
+// announcement, not to the announcement's.
+private void takeOverAnnounceVolume(String url) {
+    if (!state.ttsActive || !state.ttsVolumeApplied || !(state.ttsMode in ["restore", "resume"]) || state.ttsRestore?.volume == null) return
+    Integer orig = state.ttsRestore.volume as Integer
+    String key = device.id as String
+    Map img = imageSess[key]
+    // an untimed image with no volume has no entry yet; it needs one now to drive the restore
+    if (!img || img.url != url) img = [url: url, secs: 0, shown: false, armed: false]
+    if (img.imageVol == null) img.imageVol = device.currentValue("volume") as Integer
+    img.restoreVol = (img.imageVol == orig) ? null : orig     // already there: a no-op SET_VOLUME would beep
+    imageSess[key] = img
+}
+
 private void startMedia(Map a) {
     takePriorApp()      // this load owns the device now; don't let the evicted app leak into a later announcement's restore
+    if (a.image) takeOverAnnounceVolume(a.url as String)     // needs the TTS fields cleared just below
     state.ttsActive = false
     state.ttsMode = "none"
+    Integer reqId = null
+    if (a.image) {
+        Map img = imageSess[device.id as String]
+        if (img && img.url == a.url && !img.shown) {
+            img.loadSent = true
+            // allocate the LOAD's requestId up front so a LOAD_FAILED can be matched to this image (see imageLoadFailed)
+            reqId = nextRequestId()
+            img.loadReqId = reqId
+            img.sessionId = state.sessionId     // the session stopFailedImage may close; noteImageShowing sets it again
+            // some receivers never answer a LOAD whose host is unreachable (no LOAD_FAILED): give up after 20 s
+            runIn(20, "imageLoadWatchdog", [data: [reqId: reqId]])
+        }
+    } else {
+        // a track cast over a showImage ends the image: put back the volume it replaced, unless this track sets its own
+        Integer imgVol = handOverImageVolume()
+        if (imgVol != null && a.volume == null) { sendSetVolume([level: imgVol / 100.0d]); sendEventIfChanged("volume", imgVol) }
+    }
     if (a.volume != null) sendSetVolume([level: (Math.max(0, Math.min(100, (a.volume as Integer))) / 100.0d)])
-    sendMediaLoad(a.url, a.title, a.subtitle, null)
+    sendMediaLoad(a.url, a.title, a.subtitle, null, 0, a.contentType as String, reqId)
 }
 
 // What was on the device before the announcement, so finishTts can put it back.
@@ -525,16 +883,18 @@ private boolean isPlayableUrl(String s) {
     return u.startsWith("http://") || u.startsWith("https://")
 }
 
-private void sendMediaLoad(String url, String title, String subtitle, String art, Integer startTime = 0) {
+private void sendMediaLoad(String url, String title, String subtitle, String art, Integer startTime = 0, String contentType = null, Integer requestId = null) {
     if (!state.transportId) { logWarn "sendMediaLoad: no transportId"; return }
+    String ctype = contentType ?: inferContentType(url)
     Map media = [
         contentId  : url,
         streamType : "BUFFERED",
-        contentType: inferContentType(url),
-        metadata   : [metadataType: 0, title: (title ?: ""), subtitle: (subtitle ?: "")]
+        contentType: ctype,
+        // metadataType 4 = PhotoMediaMetadata, 0 = GenericMediaMetadata
+        metadata   : [metadataType: (ctype.startsWith("image/") ? 4 : 0), title: (title ?: ""), subtitle: (subtitle ?: "")]
     ]
     if (art) media.metadata.images = [[url: art]]
-    Map load = [type: "LOAD", requestId: nextRequestId(), autoplay: true, currentTime: (startTime ?: 0), media: media]
+    Map load = [type: "LOAD", requestId: (requestId ?: nextRequestId()), autoplay: true, currentTime: (startTime ?: 0), media: media]
     sendCastMessage(SRC, state.transportId, NS_MEDIA, JsonOutput.toJson(load))
 }
 
@@ -557,6 +917,13 @@ private String inferContentType(String url) {
     if (u.endsWith(".mp4") || u.endsWith(".m4v")) return "video/mp4"
     if (u.endsWith(".m3u8")) return "application/x-mpegurl"
     if (u.endsWith(".mpd"))  return "application/dash+xml"
+    // still images (Nest Hub / Chromecast with a screen): the Default Media Receiver displays these when the LOAD
+    // says image/*; sent as the audio/mpeg default they fail with LOAD_FAILED
+    if (u.endsWith(".jpg") || u.endsWith(".jpeg")) return "image/jpeg"
+    if (u.endsWith(".png"))  return "image/png"
+    if (u.endsWith(".gif"))  return "image/gif"
+    if (u.endsWith(".webp")) return "image/webp"
+    if (u.endsWith(".bmp"))  return "image/bmp"
     return "audio/mpeg"
 }
 
@@ -591,7 +958,7 @@ def connect() {
             markOffline(msg)
         } else {
             logWarn "connect: failed to ${getIp()}:${getPort()} - ${msg}"
-            if (isKeepAlive()) scheduleReconnect() else state.pendingActions = []
+            if (isKeepAlive()) scheduleReconnect() else { state.pendingActions = []; imageQueueDropped() }
         }
     }
 }
@@ -644,6 +1011,7 @@ private void handleSocketDown(String why) {
         scheduleReconnect()
     } else {
         state.pendingActions = []            // on-demand: don't reconnect, the next poll re-establishes
+        imageQueueDropped()
     }
 }
 
@@ -665,6 +1033,7 @@ private void markOffline(String why) {
     List held = heldActions()
     state.pendingActions = held              // recent commands wait for the device (heldActions); the rest are dropped
     if (held) logInfo "offline at ${getIp()}:${getPort()}; holding ${held.size()} command(s) for up to ${(HOLD_MS / 1000) as Integer} s"
+    imageQueueDropped()
     unschedule("heartbeatTick")
     sendEventIfChanged("connectionStatus", "offline")
     sendEventIfChanged("playbackStatus", "OFFLINE")
@@ -877,6 +1246,13 @@ private void handleReceiverStatus(Map p) {
         if (st.volume.level != null) sendEventIfChanged("volume", Math.round((st.volume.level as BigDecimal).doubleValue() * 100) as Integer)
         if (st.volume.muted != null) sendEventIfChanged("mute", st.volume.muted ? "muted" : "unmuted")
     }
+    // a showImage whose queue was dropped before it showed: put the volume back if the device really is off it
+    Map img = imageSess[device.id as String]
+    if (img?.pendingRestore && st.volume?.level != null) {
+        imageSess.remove(device.id as String)
+        Integer curVol = Math.round((st.volume.level as BigDecimal).doubleValue() * 100) as Integer
+        if (curVol == (img.imageVol as Integer) && curVol != (img.restoreVol as Integer)) { logInfo "showImage: restoring volume ${img.restoreVol}"; setDeviceVolume(img.restoreVol as Integer) }
+    }
     def apps = st.applications ?: []
     if (apps.isEmpty()) {
         sendEventIfChanged("currentApp", "none")
@@ -886,6 +1262,9 @@ private void handleReceiverStatus(Map p) {
         clearNowPlaying()
         state.appId = null; state.transportId = null; state.sessionId = null; state.mediaSessionId = null
         if (state.conn == "APP_CONNECTED") setConn("READY", "DMR exited (receiver idle)")   // a new announce must relaunch it
+        // a showImage session has ended -> put its volume back (only once the image has really been on screen: a
+        // status taken while the receiver is still launching also reports no apps)
+        imageSessionEnded()
     } else {
         // prefer the media-capable app: a receiver can list a control/idle app alongside the one actually playing
         def mediaApp = apps.find { a -> (a.namespaces ?: []).any { it?.name == NS_MEDIA } }
@@ -893,6 +1272,8 @@ private void handleReceiverStatus(Map p) {
         sendEventIfChanged("currentApp", app0.displayName ?: app0.appId)
         sendEventIfChanged("appStatusText", app0.statusText ?: NO_MEDIA)
         state.appId = app0.appId
+        // a showImage session has ended and the display went back to its ambient app (e.g. Nest Hub "Backdrop")
+        if (app0.appId != APP_DMR) imageSessionEnded()
         String newTransport = app0.transportId
         if (newTransport) {
             boolean changed = (newTransport != state.transportId)
@@ -938,6 +1319,7 @@ private void handleMediaStatus(Map p) {
     boolean wasTts = state.ttsActive     // capture before the TTS block below can flip it off (finishTts)
 
     String ps = s.playerState ?: "UNKNOWN"
+    noteImageShowing(ps, s.mediaSessionId, p.requestId)
     sendEventIfChanged("playbackStatus", ps)
     sendEventIfChanged("status", mapPlayerState(ps))
     if (s.currentTime != null) sendEventIfChanged("mediaPosition", (s.currentTime as BigDecimal).intValue())
@@ -947,7 +1329,9 @@ private void handleMediaStatus(Map p) {
     def media = s.media
     if (media != null) {
         if (media.duration != null) sendEventIfChanged("mediaDuration", (media.duration as BigDecimal).intValue())
-        if (media.contentId != null) sendEventIfChanged("mediaContentId", media.contentId)
+        if (media.contentId != null) {
+            sendEventIfChanged("mediaContentId", media.contentId)
+        }
         def md = media.metadata ?: [:]
         title = md.title
         artist = md.artist ?: md.subtitle
@@ -967,7 +1351,10 @@ private void handleMediaStatus(Map p) {
     // IDLE - never on a transient INTERRUPTED (that transient is the old 2s-cutoff / first-word bug).
     if (state.ttsActive && state.ttsPhase == "tts") {
         if (ps == "PLAYING") state.ttsStarted = true
-        else if (state.ttsStarted && ps == "IDLE" && s.idleReason != "INTERRUPTED") finishTts()
+        else if (state.ttsStarted && ps == "IDLE" && s.idleReason != "INTERRUPTED") {
+            if (s.idleReason == "ERROR") warnTtsError()
+            finishTts()
+        }
     }
 
     // Once playback has genuinely stopped, blank the now-playing fields so the device page doesn't keep showing the
@@ -989,9 +1376,26 @@ private void handleMediaStatus(Map p) {
     maybeIdleDisconnect()
 }
 
+// The speaker reported PLAYING and then gave up with idleReason ERROR: usually nothing was heard. ttsStartCheck can't
+// catch this (playback did "start"), so without this warning it looks like a normal finish.
+private void warnTtsError() {
+    String url = state.ttsUrl ?: ""
+    String hint = ""
+    if (!settings.ttsFromFiles) hint = " - if short announcements are silent, turn on 'Play announcements from File Manager' in this device's preferences"
+    else if (!url.contains("/local/")) hint = " - it was not played from File Manager; see the earlier localTtsUrl/uploadTtsFile message"
+    logWarn "TTS: the speaker reported an error playing the announcement, it may not have been heard (${url})${hint}"
+}
+
 private void handleMediaError(Map p) {
     logWarn "media error: ${p.type} ${p}"
-    if (!state.ttsActive) return
+    if (!state.ttsActive) { imageLoadFailed(p); return }
+    // an error for another request (e.g. a picture the announcement replaced while it was loading) must not end the
+    // announcement. No requestId, or none recorded (hub restarted mid-announcement): treat it as ours, as before.
+    Integer ttsReq = (Integer) ttsLoadReq[device.id as String]
+    if (p.requestId && ttsReq != null && (p.requestId as Integer) != ttsReq) {
+        logDebug "media error is for request ${p.requestId}, not the announcement's (${ttsReq}) - ignored"
+        return
+    }
     // a failed silent lead-in must not abort the announcement - play it directly instead
     if (state.ttsPhase == "preroll") loadTtsNow()
     else finishTts()

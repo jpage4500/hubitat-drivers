@@ -823,7 +823,9 @@
 
     // Use access_token and appId from URL if present
     let appId = getAppIdFromPath() || localStorage.getItem('fileManagerAppId') || '';
-    let accessToken = getUrlParam('access_token') || localStorage.getItem('fileManagerAccessToken') || '';
+    // The token stays in memory: any page served from the hub's address can read localStorage.
+    let accessToken = getUrlParam('access_token') || '';
+    localStorage.removeItem('fileManagerAccessToken'); // saved by earlier versions
     let API_BASE = appId ? `/apps/api/${appId}` : '';
 
     // Font size control functions
@@ -1556,7 +1558,6 @@
         appId = newAppId;
         accessToken = newAccessToken;
         localStorage.setItem('fileManagerAppId', appId);
-        localStorage.setItem('fileManagerAccessToken', accessToken);
         API_BASE = `/apps/api/${appId}`;
         showAlert('Token updated successfully!', 'success');
         closeModal('tokenModal');
