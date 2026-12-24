@@ -1,4 +1,5 @@
 import groovy.transform.Field
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * ------------------------------------------------------------------------------------------------------------------------------
@@ -54,6 +55,9 @@ preferences {
 // probe only ever hits hosts in the current mDNS read, so retrying is cheap)
 @Field static final Long RELOCATE_EVERY_MS = 50 * 1000
 @Field static final Long RELOCATE_GIVE_UP_MS = 5 * 60 * 1000
+// dni -> when that child last reported it couldn't be reached. Written from the children's threads, so it can't live in
+// state; lost on a reboot, when RELOCATE_EVERY_MS takes over
+@Field static final Map relocAnswered = new ConcurrentHashMap()
 
 // ----------------------------------------------------------------------------
 // lifecycle
@@ -137,9 +141,12 @@ def pollDevices() {
     relocateNow()
 }
 
-// Called through the parent device the moment a child goes offline (and by every poll). Coalesced into one run, so
-// relocateOffline's state is only ever updated from relocateTick.
-def relocateNow() { runInMillis(500, 'relocateTick', [overwrite: true]) }
+// Called through the parent device whenever a child can't be reached (dni given), and by every poll. Coalesced into one
+// run, so relocateOffline's state is only ever updated from relocateTick.
+def relocateNow(String dni = null) {
+    if (dni) relocAnswered[dni] = now()
+    runInMillis(500, 'relocateTick', [overwrite: true])
+}
 
 def relocateTick() {
     def parent = getParentDevice()
@@ -151,16 +158,21 @@ def relocateTick() {
 // (Google does this on its own), or a device got a new DHCP lease. Nothing else re-points an existing child -
 // only Done does, and only if someone opens the app - so the device stays silently unreachable.
 //
-// While a child reads offline, it is pointed at the next address to try, and the child's own reconnect tells us
-// whether it worked (a wrong host refuses at once and the child goes offline again; the right one brings it
-// online and ends the search). The search starts the moment the child goes offline (the child calls
-// childWentOffline on the parent, which calls relocateNow), and moves to the next address as soon as the child
-// has answered for the last one, or after RELOCATE_EVERY_MS if it hasn't. Addresses, in order:
+// While a child is offline, it is pointed at the next address to try (tryChildAddress), and its own connect tells us
+// whether it worked: a wrong host refuses at once and the child reports back, the right one brings it online and ends
+// the search. The child reads 'offline' the whole time. The search starts the moment the child goes offline (the child
+// calls childWentOffline on the parent, which calls relocateNow), and moves on as soon as the child has reported back
+// for the last address, or after RELOCATE_EVERY_MS if it hasn't. Addresses, in order:
 //   1. any address the hub's mDNS cache lists for the device that it isn't already using;
 //   2. for a GROUP, the same port on every other Cast device seen in the cache. Groups keep their port when
 //      Google moves them, but the hub's cache often keeps the OLD record, so step 1 alone can't find them.
-// Once every candidate has been tried without success, the device waits RELOCATE_GIVE_UP_MS before the next
-// round, so a group deleted in Google Home doesn't churn forever.
+//      Nothing in the protocol says which group answered, so addresses known to be another group's are skipped.
+// Once every candidate has been tried without success, the child goes back to the address it had when the search
+// began (its own retries go there) and waits RELOCATE_GIVE_UP_MS before the next round, so a group deleted in
+// Google Home doesn't churn forever.
+//
+// A search is only forgotten once the child is 'online' (or was disconnected by hand): a child that reads 'idle' was
+// re-initialized in the middle of it and hasn't answered yet.
 //
 // A round starts over whenever the child reached 'online' since it began, even for a few seconds between two
 // polls: Google can bounce a group between two speakers for minutes, and an address that just worked must not
@@ -170,23 +182,28 @@ private void relocateOffline(parent, List kids) {
     Map nextAt = (state.relocNextMs ?: [:]) as Map        // dni -> earliest next attempt
     Map since = (state.relocSince ?: [:]) as Map          // dni -> when this round started (ms)
     Map triedAt = (state.relocAt ?: [:]) as Map           // dni -> when it was last pointed at a new address (ms)
-    List offline = kids.findAll { it.currentValue('connectionStatus') == 'offline' }
-    Set offDnis = offline.collect { it.deviceNetworkId } as Set
-    tried = tried.findAll { offDnis.contains(it.key) }   // back online (or gone): forget its search
-    nextAt = nextAt.findAll { offDnis.contains(it.key) }
-    since = since.findAll { offDnis.contains(it.key) }
-    triedAt = triedAt.findAll { offDnis.contains(it.key) }
-    offline.each { child ->
+    Map home = (state.relocHome ?: [:]) as Map            // dni -> the address it had when this round started
+    List lost = kids.findAll {
+        String st = it.currentValue('connectionStatus')
+        st == 'offline' || (st == 'idle' && nextAt[it.deviceNetworkId])
+    }
+    Set lostDnis = lost.collect { it.deviceNetworkId } as Set
+    tried = tried.findAll { lostDnis.contains(it.key) }   // back online (or gone): forget its search
+    nextAt = nextAt.findAll { lostDnis.contains(it.key) }
+    since = since.findAll { lostDnis.contains(it.key) }
+    triedAt = triedAt.findAll { lostDnis.contains(it.key) }
+    home = home.findAll { lostDnis.contains(it.key) }
+    lost.each { child ->
         String dni = child.deviceNetworkId
         if (since[dni] && wentOnlineSince(child, since[dni] as Long)) {
             logInfo "relocate: ${child.displayName} was online since its search began; starting over"
-            tried.remove(dni)
-            nextAt.remove(dni)
-            since.remove(dni)
-            triedAt.remove(dni)
+            [tried, nextAt, since, triedAt, home].each { it.remove(dni) }
         }
     }
-    List due = offline.findAll { now() >= ((nextAt[it.deviceNetworkId] ?: 0L) as Long) || answeredSince(it, triedAt[it.deviceNetworkId] as Long) }
+    List due = lost.findAll {
+        String dni = it.deviceNetworkId
+        now() >= ((nextAt[dni] ?: 0L) as Long) || (triedAt[dni] && ((relocAnswered[dni] ?: 0L) as Long) > (triedAt[dni] as Long))
+    }
     if (due) {
         scanMdns()                                        // synchronous read of the hub's cache
         if (((state.lastScanFound ?: 0) as Integer) > 0) {
@@ -199,30 +216,30 @@ private void relocateOffline(parent, List kids) {
                 String dni = child.deviceNetworkId
                 Map d = disc[dni] as Map
                 String cur = addrOf(child)
-                List seen = (d && d.lastSeenMs && (d.lastSeenMs as Long) >= fresh) ? ((d.addrs ?: ["${d.ip}:${d.port}"]) as List).collect { it.toString() } : []
+                List seen = (d && d.lastSeenMs && (d.lastSeenMs as Long) >= fresh) ? addrsOf(d) : []
                 List options = seen.findAll { it != cur }
                 boolean isGroup = child.getDataValue('deviceType') == 'group' || d?.deviceType == 'group'
                 if (isGroup) {
                     String port = child.getDataValue('port') ?: "${DEFAULT_PORT}"
-                    options += hosts.collect { "${it}:${port}".toString() }.findAll { it != cur && !options.contains(it) }
+                    List others = othersAddrs(dni, disc, kids, fresh)
+                    options += hosts.collect { "${it}:${port}".toString() }.findAll { it != cur && !options.contains(it) && !others.contains(it) }
                 }
                 List done = ((tried[dni] ?: []) as List)
                 String next = options.find { !done.contains(it) }
                 if (!next) {
                     if (options) logInfo "relocate: ${child.displayName} not found at any of ${options.size()} address(es); trying again in ${(RELOCATE_GIVE_UP_MS / 60000) as Integer} min"
-                    tried.remove(dni)
-                    since.remove(dni)
-                    triedAt.remove(dni)
+                    String back = home[dni]
+                    [tried, since, triedAt, home].each { it.remove(dni) }
                     nextAt[dni] = now() + RELOCATE_GIVE_UP_MS
+                    if (back && back != cur) pointAt(parent, dni, back)
                     return
                 }
-                if (!since[dni]) since[dni] = now()
+                if (!since[dni]) { since[dni] = now(); home[dni] = cur }
                 tried[dni] = done + [cur, next]
                 nextAt[dni] = now() + RELOCATE_EVERY_MS
                 triedAt[dni] = now()
-                int i = next.lastIndexOf(':')
                 logInfo "relocate: ${child.displayName} is offline at ${cur}; trying ${next}${seen.contains(next) ? ' (listed in mDNS)' : ''}"
-                parent.createChild(dni, null, next.substring(0, i), next.substring(i + 1), null, null)
+                pointAt(parent, dni, next)
             }
         }
     }
@@ -230,14 +247,21 @@ private void relocateOffline(parent, List kids) {
     state.relocNextMs = nextAt
     state.relocSince = since
     state.relocAt = triedAt
+    state.relocHome = home
 }
 
-// true if the child reported offline again after it was pointed at a new address at triedMs: that address refused,
-// so the next one can be tried now rather than after RELOCATE_EVERY_MS
-private boolean answeredSince(child, Long triedMs) {
-    if (!triedMs) return false
-    def st = child.currentState('connectionStatus')
-    return st?.value == 'offline' && st.date && st.date.time > triedMs
+private void pointAt(parent, String dni, String addr) {
+    int i = addr.lastIndexOf(':')
+    parent.tryChildAddress(dni, addr.substring(0, i), addr.substring(i + 1))
+}
+
+// addresses that belong to a different device: listed for it in this mDNS read, or where its child is online now.
+// Entries without a uuid don't count: one of those can be a duplicate of the very group being looked for.
+private List othersAddrs(String dni, Map disc, List kids, Long fresh) {
+    List out = []
+    disc.each { k, o -> if (k != dni && o.uuid && o.lastSeenMs && (o.lastSeenMs as Long) >= fresh) out += addrsOf(o as Map) }
+    kids.each { if (it.deviceNetworkId != dni && it.getDataValue('uuid') && it.currentValue('connectionStatus') == 'online') out << addrOf(it) }
+    return out
 }
 
 // true if the child's connectionStatus read 'online' at any point after startMs
@@ -251,6 +275,7 @@ private boolean wentOnlineSince(child, Long startMs) {
 }
 
 private String addrOf(child) { return "${child.getDataValue('ip')}:${child.getDataValue('port') ?: DEFAULT_PORT}".toString() }
+private List addrsOf(Map d) { return ((d.addrs ?: ["${d.ip}:${d.port}"]) as List).collect { it.toString() } }
 
 // ----------------------------------------------------------------------------
 // UI
@@ -439,12 +464,18 @@ def scanMdns() {
         }
         // Entries the old MAC fallback filed for a bare group record (name = the instance name, no uuid) are
         // duplicates of the real group entry. Drop them, and their checkbox, so Done stops re-creating the
-        // duplicate child (syncChildren deletes it once the entry is gone).
+        // duplicate child (syncChildren deletes it once the entry is gone). But if the real entry is unchecked, the
+        // duplicate is the device in use: keep it, at the group's current address (scans no longer update it).
         List dupes = disc.findAll { dni, d ->
-            String u = isEmpty(d.uuid) ? uuidFromInstanceName(d.name as String) : null
-            String real = "GoogleChromecastPlus-${u}".toString()
-            u && dni != real && disc.containsKey(real)
+            String real = isEmpty(d.uuid) ? realDniOf(d as Map) : null
+            real && dni != real && disc.containsKey(real)
         }.keySet().toList()
+        List inUse = dupes.findAll { dni -> !isSelected(realDniOf(disc[dni] as Map)) }
+        inUse.each { dni ->
+            Map real = disc[realDniOf(disc[dni] as Map)] as Map
+            disc[dni] = (disc[dni] as Map) + [ip: real.ip, port: real.port, addrs: real.addrs, deviceType: real.deviceType, lastSeenMs: real.lastSeenMs]
+        }
+        dupes = dupes - inUse
         if (dupes) {
             dupes.each { dni -> disc.remove(dni); app.removeSetting("sel_${cleanId(dni)}") }
             logInfo "scanMdns: dropped ${dupes.size()} duplicate group entr${dupes.size() == 1 ? 'y' : 'ies'} keyed by a host speaker's MAC: ${dupes.join(', ')}"
@@ -496,6 +527,11 @@ private String cleanId(String s) { return (s ?: '').replaceAll('[^A-Za-z0-9]', '
 private String uuidFromInstanceName(String name) {
     def m = (name ?: '') =~ /(?i)-([0-9a-f]{32})(?:-\d+)?$/      // groups announce as ...-<uuid>-1
     return m.find() ? m.group(1).toLowerCase() : null
+}
+// the DNI an entry's instance name says it should have, or null
+private String realDniOf(Map d) {
+    String u = uuidFromInstanceName(d.name as String)
+    return u ? "GoogleChromecastPlus-${u}".toString() : null
 }
 private String manualDni(String ip) { return "GoogleChromecastPlus-${cleanId(ip)}" }
 
@@ -650,13 +686,14 @@ private void syncChildren() {
         if (!wanted.contains(child.deviceNetworkId)) parent.deleteChild(child.deviceNetworkId)
     }
 }
-// The address Done gives a child: the scanned one, unless the child is working at another address this read
-// also listed - a stale record for a moved group must not pull a working device back to its old host.
+// The address Done gives a child: the scanned one, unless the child is online where it is - mDNS often has only the old
+// record of a moved group, which must not pull a working device back to its old host. A child that hasn't connected yet
+// ('idle') keeps its address if this read also listed it.
 private Map addressFor(parent, String dni, Map d) {
     def child = parent.getChildDevices()?.find { it.deviceNetworkId == dni }
-    if (child && child.currentValue('connectionStatus') != 'offline') {
-        String cur = addrOf(child)
-        if (((d.addrs ?: []) as List).collect { it.toString() }.contains(cur)) {
+    String st = child?.currentValue('connectionStatus')
+    if (child && st != 'offline') {
+        if ((st == 'online' && child.getDataValue('ip')) || (d.addrs && addrsOf(d).contains(addrOf(child)))) {
             return [ip: child.getDataValue('ip'), port: child.getDataValue('port') ?: DEFAULT_PORT]
         }
     }

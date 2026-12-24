@@ -68,7 +68,7 @@
 - Chromecast+: a picture that fails to load no longer cuts off an announcement
 - Chromecast+: a timed picture that fails to load no longer leaves a blank cast screen
 - Chromecast+: a picture shown during an announcement no longer leaves the volume changed
-- Chromecast+: a Cast group that Google moves to another speaker is found again, usually within seconds, instead of going silent
+- Chromecast+: a Cast group that moves to another speaker no longer goes silent
 - Chromecast+: Refresh Devices no longer adds a duplicate device for a Cast group that moved
-- Chromecast+: a command sent while a device is briefly unreachable plays once it's back (within 60 s)
+- Chromecast+: a command sent while a device is briefly unreachable plays once it's back
 - Chromecast+: a device that drops off the network is retried after 30 s instead of 5 min

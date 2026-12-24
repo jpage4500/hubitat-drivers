@@ -99,6 +99,16 @@ def createChild(String dni, String label, String ip, String port, String uuid = 
     return child
 }
 
+// the app is looking for an offline child at another address: point it there and have it try, without the reset (and
+// the status events) of initialize()
+def tryChildAddress(String dni, String ip, String port) {
+    def child = getChildDevice(dni)
+    if (!child) return
+    child.updateDataValue("ip", ip)
+    child.updateDataValue("port", port ?: "8009")
+    child.tryAddress()
+}
+
 def deleteChild(String dni) {
     if (getChildDevice(dni)) {
         deleteChildDevice(dni)
@@ -175,10 +185,10 @@ private void speakTo(kids, text, volume, voice, String what, Integer total = nul
 // children call this when their status changes
 def childStatusChanged() { runIn(1, "recomputeSummary") }
 
-// a child just went offline: have the app look for it at another address now (a Cast group Google moved to another
-// speaker) rather than at its next poll, up to a minute later
+// a child couldn't be reached (it just went offline, or an address the app had it try was wrong): have the app look for
+// it at the next address now (a Cast group Google moved to another speaker) rather than at its next poll
 def childWentOffline(String dni) {
-    try { parent?.relocateNow() } catch (e) { logDebug "childWentOffline: ${e.message}" }
+    try { parent?.relocateNow(dni) } catch (e) { logDebug "childWentOffline: ${e.message}" }
 }
 
 def recomputeSummary() {

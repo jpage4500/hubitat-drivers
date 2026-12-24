@@ -95,11 +95,13 @@ Two things made it worse, both fixed in the app:
   entries it finds in `state.discovered`.
 - **Nothing re-points a working install.** Only Done updates a child's address. `pollDevices()` now calls
   `relocateOffline()`: for each child reading `offline`, at most every `RELOCATE_EVERY_MS`, it points the child
-  at the next untried address and lets the child's reconnect say whether it worked (a wrong host refuses at
-  once and the child goes offline again). Candidates are first the addresses mDNS lists for that DNI
+  at the next untried address and lets the child's connect say whether it worked (a wrong host refuses at
+  once and the child reports back). Candidates are first the addresses mDNS lists for that DNI
   (`addrs`), then, for a group, **the same port on every Cast device in the current read**: the hub's cache
   often keeps the group's *old* record after a move, so mDNS alone can't find it. After a full round without
-  success the device waits `RELOCATE_GIVE_UP_MS` (a group deleted in Google Home shouldn't churn forever).
+  success the child goes back to the address it started from and waits `RELOCATE_GIVE_UP_MS` (a group deleted
+  in Google Home shouldn't churn forever). A probe can't tell *which* group answered, so addresses that belong
+  to another device (`othersAddrs()`) are skipped.
   A round starts over if the child reached `online` at any point since it began (`wentOnlineSince()` reads
   `statesSince`): a group Google bounces between two speakers can connect for seconds between polls, and the
   first version kept that address crossed off and gave up for 30 min (2026-12-08). The wait is now 5 min.
@@ -108,20 +110,28 @@ Two things made it worse, both fixed in the app:
 - **Event-driven since 2026-12-10.** `markOffline()` in the child calls `childWentOffline(dni)` on the parent,
   which calls the app's `relocateNow()`; that and every poll coalesce into one `relocateTick` (`runInMillis`,
   overwrite), the only place `relocateOffline` runs. A child is due for its next address as soon as it reports
-  `offline` again after the last attempt (`answeredSince`, against `state.relocAt`), so a wrong host costs ~3 s
+  back after the last attempt (`relocAnswered` against `state.relocAt`), so a wrong host costs ~3 s
   instead of `RELOCATE_EVERY_MS`, which is now only the fallback for an attempt that got no answer. On the
   reporting hub a moved group was back in 15–75 s with polling only.
+- **Probing is quiet.** The app probes with `tryChildAddress()` → the child's `tryAddress()`, never
+  `initialize()`: the child reads `offline` until an address answers. Going through `initialize()` flipped
+  `connectionStatus` idle/offline once per address (firing "went offline" rules) and made the app lose its place.
+  Don't detect a failed probe from `connectionStatus` events; there are none.
+- **Superseded connects.** `connect()` can block ~130 s on a dead host. Each connect and re-point takes a number
+  (`connAttempt`); a failure that comes back to a newer number is ignored.
 - **Commands are held through an outage.** `markOffline()` used to drop `pendingActions`; it now keeps the
-  ones a caller sent (`HOLD_TYPES`: announce, media, setVolume, setMute, launch; never an image) that are
-  younger than `HOLD_MS` (60 s, stamped `at` by `enqueue`). `initialize()` keeps them too, since that's how the
-  app re-points a child, and connects even in on-demand mode when something is held. `dropStaleHeld()` drops
+  ones a caller sent (`HOLD_TYPES`: announce, media, setVolume, setMute, launch; never an image or its volume) that are
+  younger than `HOLD_MS` (60 s, stamped `at` by `enqueue`), and retries every `HELD_RETRY_S` meanwhile.
+  `initialize()` keeps them too, since Done can re-point a child through it, and connects even in on-demand mode
+  when something is held. `dropStaleHeld()` drops
   any that aged past `HOLD_MS` before the device came back. So a doorbell chime sent mid-move plays a few
   seconds late instead of never.
 - `markOffline()`'s own retry backs off 30/60/120/300 s (`OFFLINE_RETRY_S`, reset when the device answers)
   instead of a flat 300 s: a speaker that left Wi-Fi for 2 min stayed offline 15 min (2026-12-08).
 
-`syncChildren()` keeps a child that is online at one of the scanned `addrs` where it is (`addressFor()`), so
-a stale record can't pull a working group back to its old host on Done. `createChild()` (parent) also
+`syncChildren()` leaves a child that is online where it is (`addressFor()`), so a stale record can't pull a
+working group back to its old host on Done. The duplicate cleanup keeps a duplicate whose real entry is
+unchecked (it's the device in use) and gives it the group's address. `createChild()` (parent) also
 re-initializes when only the port changed.
 
 ## How TTS works (current)
