@@ -80,3 +80,9 @@
 - File Manager+: a folder rename stopped part way can be run again, or back, to finish it
 - File Manager+: deleting a file or folder now reports a delete that failed
 - File Manager+: empty files can be downloaded, and a missing file answers "not found"
+- File Manager+: a new or renamed folder no longer takes in top-level files that share its prefix
+- File Manager+: two changes at once can no longer overwrite each other's files
+- File Manager+: folder markers can no longer be renamed, moved or deleted as files
+- File Manager+: empty files are shown and can be uploaded; each upload is read back
+- File Manager+: a file list the hub can't produce shows an error instead of an empty folder
+- File Manager+: deleting a folder that doesn't exist answers "not found"

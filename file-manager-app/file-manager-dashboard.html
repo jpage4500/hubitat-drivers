@@ -1035,6 +1035,11 @@
                 try {
                     const data = JSON.parse(text);
                     //console.log('Files API response:', data);
+                    if (data.success === false) {
+                        fileList.innerHTML = '';
+                        showAlert('Error loading files: ' + (data.message || 'Unknown error'), 'error');
+                        return;
+                    }
                     currentFiles = data.files || [];
                     displayFiles(currentFiles);
                     updateBreadcrumb();
@@ -1080,7 +1085,7 @@
     // Ensure the table rows have a dataset attribute for filenames
     function displayFiles(files) {
         const fileList = document.getElementById('fileList');
-        let filteredFiles = files.filter(file => file.isFolder || (file.size && file.size > 0));
+        let filteredFiles = files;
         if (fileFilter && fileFilter.trim() !== '') {
             const filterLower = fileFilter.trim().toLowerCase();
             filteredFiles = filteredFiles.filter(file => file.name.toLowerCase().includes(filterLower));
@@ -1246,6 +1251,10 @@
             .then(text => {
                 try {
                     const data = JSON.parse(text);
+                    if (data.success === false) {
+                        showAlert('Error loading folders: ' + (data.message || 'Unknown error'), 'error');
+                        return;
+                    }
                     const folderList = document.getElementById('folderList');
                     folderList.innerHTML = '<li class="folder-item active" data-folder="">📁 Root</li>';
 
@@ -1522,6 +1531,8 @@
         const newDisplayName = document.getElementById('renameInput').value.trim();
         if (!validateFileName(newDisplayName)) return;
         const {fullName, storageName, isFolder} = renameTarget;
+        // Unchanged: nothing to send (an old folder name with '_' would otherwise be sent with '-')
+        if (newDisplayName === toDisplayName(storageName, isFolder)) return closeModal('renameModal');
         const newStorageName = toStorageName(newDisplayName, isFolder);
         fetch(`${API_BASE}/rename?access_token=${accessToken}`, {
             method: 'POST',
@@ -1656,6 +1667,11 @@
             .then(text => {
                 try {
                     const data = JSON.parse(text);
+                    if (data.success === false) {
+                        closeModal('moveModal');
+                        showAlert('Error loading folders: ' + (data.message || 'Unknown error'), 'error');
+                        return;
+                    }
                     (data.folders || []).forEach(folder => {
                         const option = document.createElement('option');
                         option.value = folder.name;

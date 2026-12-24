@@ -2,6 +2,8 @@ import groovy.json.JsonOutput
 import groovy.transform.Field
 import java.nio.file.AccessDeniedException
 import java.nio.file.NoSuchFileException
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 
 definition(
     name: "File Manager+",
@@ -136,8 +138,7 @@ def getAllFiles() {
 }
 
 // Filter files based on preferences
-def getFilteredFiles() {
-    def allFiles = getAllFiles()
+def getFilteredFiles(allFiles = getAllFiles()) {
     def filteredFiles = allFiles
 
     // Filter by hidden files
@@ -216,6 +217,43 @@ static String notInFolderMessage(String folder, String baseName, List<String> fo
     return other ? "${baseName} would be stored as ${name}, a file of folder ${other}" : "${name} would be read as a folder"
 }
 
+// The first of these request fields that is present but not text, else null
+static String notText(Map p, List<String> fields) {
+    return fields.find { p[it] != null && !(p[it] instanceof String) }
+}
+
+// Top-level files a new folder of this name would take in: their names start with folder_<name>_
+static List<String> filesTakenBy(String name, files, List<String> folderNames) {
+    if (folderNames.contains(name)) return []
+    def withNew = folderNames + [name]
+    return files.findAll { !isMarker(it.name) && folderOf(it.name, withNew) == name }*.name
+}
+
+static String markerName(String folder) {
+    return FOLDER_PREFIX + folder + FOLDER_NAME_SUFFIX
+}
+
+// A folder's marker text, or null when it cannot be read
+String markerText(String folder) {
+    try {
+        byte[] bytes = downloadHubFile(markerName(folder))
+        return bytes == null ? null : new String(bytes, "UTF-8")
+    } catch (Exception e) {
+        return null
+    }
+}
+
+// True when both files hold the same bytes
+boolean sameContent(String a, String b) {
+    try {
+        byte[] x = downloadHubFile(a)
+        byte[] y = downloadHubFile(b)
+        return x != null && y != null && x.length == y.length && Arrays.equals(x, y)
+    } catch (Exception e) {
+        return false
+    }
+}
+
 // Stored file name -> size in bytes
 static Map<String, Long> sizesOf(files) {
     Map<String, Long> sizes = [:]
@@ -278,8 +316,8 @@ void deleteQuietly(String name) {
 }
 
 // Get folders (only .marker files)
-def getFolders() {
-    return getAllFiles().findAll { isMarker(it.name) }.collect { file ->
+def getFolders(files = getAllFiles()) {
+    return files.findAll { isMarker(it.name) }.collect { file ->
         [
             name        : markerFolder(file.name),
             fullName    : file.name,
@@ -291,8 +329,7 @@ def getFolders() {
 }
 
 // Get files in a specific folder
-def getFilesInFolder(String folderName) {
-    def allFiles = getAllFiles()
+def getFilesInFolder(String folderName, allFiles = getAllFiles()) {
     def folderNames = folderNamesIn(allFiles)
     def folderPrefix = "${FOLDER_PREFIX}${folderName}_"
     def folderFiles = allFiles.findAll { !isMarker(it.name) && folderOf(it.name, folderNames) == folderName }
@@ -396,13 +433,20 @@ def listFiles() {
     def folder = (request.JSON?.folder) ?: params.folder
     //logDebug("Listing files in folder: ${folder ?: 'all'}"
 
+    def hubFiles
+    try {
+        hubFiles = listHubFiles()
+    } catch (Exception e) {
+        log.error "Error listing files: ${e.message}"
+        return renderResponse(500, "Could not list files: ${e.message}")
+    }
     def files
     if (folder) {
-        files = getFilesInFolder(folder)
+        files = getFilesInFolder(folder.toString().replaceAll(' ', getSpaceChar()), hubFiles)
     } else {
         // Get all files and folders
-        def allFiles = getFilteredFiles()
-        def folders = getFolders()
+        def allFiles = getFilteredFiles(hubFiles)
+        def folders = getFolders(hubFiles)
         files = []
         // Add folders first
         folders.each { folderInfo ->
@@ -440,7 +484,13 @@ def listFiles() {
 // API endpoint: List folders
 def listFolders() {
     if (!isLocalRequest()) return renderResponse(403, LOCAL_ONLY_MESSAGE)
-    def folders = getFolders()
+    def folders
+    try {
+        folders = getFolders(listHubFiles())
+    } catch (Exception e) {
+        log.error "Error listing folders: ${e.message}"
+        return renderResponse(500, "Could not list files: ${e.message}")
+    }
     def response = [
         folders: folders,
         total  : folders.size()
@@ -450,7 +500,7 @@ def listFolders() {
 }
 
 // API endpoint: Upload file
-def uploadFile() {
+def uploadFileNow() {
     if (!isLocalRequest()) return renderResponse(403, LOCAL_ONLY_MESSAGE)
     def params = request.JSON ?: [:]
     def filename = params.filename
@@ -459,7 +509,9 @@ def uploadFile() {
 
     logDebug("Uploading file: ${filename} to folder: ${folder ?: 'root'}")
 
-    if (!filename || !content) {
+    String bad = notText(params, ['filename', 'content', 'folder'])
+    if (bad) return renderResponse(400, "${bad} must be text")
+    if (!filename || content == null) {
         log.error "Missing filename: ${filename} or content"
         return renderResponse(400, "Missing filename or content")
     }
@@ -487,7 +539,7 @@ def uploadFile() {
         return renderResponse(400, "Cannot replace dashboard file: ${DASHBOARD_FILENAME}")
     }
     // replace: false (the dashboard sends it when it had to change the name) refuses an existing file
-    if (params.replace == false && files.any { it.name == target }) {
+    if (params.replace in [false, 'false'] && files.any { it.name == target }) {
         return renderResponse(409, "${target} already exists")
     }
 
@@ -500,7 +552,7 @@ def uploadFile() {
         return renderResponse(400, "Invalid content for ${filename}")
     }
 
-    def success = uploadFileWithOrganization(target, fileContent, null)
+    def success = uploadFileWithOrganization(target, fileContent, null) && readsBack(target, fileContent.length)
 
     if (success) {
         return renderResponse(200, "File uploaded successfully")
@@ -510,11 +562,13 @@ def uploadFile() {
 }
 
 // API endpoint: Delete file
-def deleteFile() {
+def deleteFileNow() {
     if (!isLocalRequest()) return renderResponse(403, LOCAL_ONLY_MESSAGE)
     def params = request.JSON ?: [:]
     def filename = params.filename
 
+    if (notText(params, ['filename'])) return renderResponse(400, "filename must be text")
+    if (filename && isMarker(filename)) return renderResponse(400, "${filename} is a folder's marker: use the folder actions")
     if (!filename) {
         log.error "Missing filename"
         return renderResponse(400, "Missing filename")
@@ -583,11 +637,12 @@ def downloadFile() {
 }
 
 // API endpoint: Create folder
-def createFolder() {
+def createFolderNow() {
     if (!isLocalRequest()) return renderResponse(403, LOCAL_ONLY_MESSAGE)
     def params = request.JSON ?: [:]
     def folderName = params.folderName
 
+    if (notText(params, ['folderName'])) return renderResponse(400, "folderName must be text")
     if (!folderName) {
         return renderResponse(400, "Missing folder name")
     }
@@ -600,27 +655,51 @@ def createFolder() {
     if (!isValidFolderName(safeFolderName)) {
         return renderResponse(400, "Invalid folder name: ${folderName} (allowed: ${FOLDER_NAME_RULE})")
     }
+    def files
+    try {
+        files = listHubFiles()
+    } catch (Exception e) {
+        return renderResponse(500, "Could not list files: ${e.message}")
+    }
+    def folderNames = folderNamesIn(files)
+    if (folderNames.contains(safeFolderName)) {
+        return renderResponse(200, "Folder already exists")
+    }
+    def taken = filesTakenBy(safeFolderName, files, folderNames)
+    if (taken) {
+        return renderResponse(409, "Top-level files would move into folder ${safeFolderName}: ${taken.join(', ')}; rename them first")
+    }
 
-    def success = createFolder(safeFolderName)
-
-    if (success) {
-        return renderResponse(200, "Folder created successfully")
-    } else {
+    if (!createFolder(safeFolderName)) {
         return renderResponse(500, "Failed to create folder: ${folderName}")
     }
+    if (markerText(safeFolderName) == null) {
+        deleteQuietly(markerName(safeFolderName))
+        return renderResponse(500, "Failed to create folder: ${folderName} (its marker did not read back)")
+    }
+    return renderResponse(200, "Folder created successfully")
 }
 
 // API endpoint: Delete folder
-def deleteFolder() {
+def deleteFolderNow() {
     if (!isLocalRequest()) return renderResponse(403, LOCAL_ONLY_MESSAGE)
     def params = request.JSON ?: [:]
     def folderName = params.folderName
 
+    if (notText(params, ['folderName'])) return renderResponse(400, "folderName must be text")
     if (!folderName) {
         return renderResponse(400, "Missing folder name")
     }
+    String safeFolderName = folderName.replaceAll(' ', getSpaceChar())
+    try {
+        if (!folderNamesIn(listHubFiles()).contains(safeFolderName)) {
+            return renderResponse(404, "Folder not found: ${folderName}")
+        }
+    } catch (Exception e) {
+        return renderResponse(500, "Could not list files: ${e.message}")
+    }
 
-    def deletedCount = deleteFolder(folderName)
+    def deletedCount = deleteFolder(safeFolderName)
 
     if (deletedCount >= 0) {
         return renderResponse(200, "Folder deleted successfully (${deletedCount} files)")
@@ -630,12 +709,15 @@ def deleteFolder() {
 }
 
 // API endpoint: Move file
-def moveFile() {
+def moveFileNow() {
     if (!isLocalRequest()) return renderResponse(403, LOCAL_ONLY_MESSAGE)
     def params = request.JSON ?: [:]
     def filename = params.filename
     def targetFolder = params.targetFolder
 
+    String bad = notText(params, ['filename', 'targetFolder'])
+    if (bad) return renderResponse(400, "${bad} must be text")
+    if (filename && isMarker(filename)) return renderResponse(400, "${filename} is a folder's marker: use the folder actions")
     if (!filename) {
         log.error "moveFile: Missing filename"
         return renderResponse(400, "Missing filename")
@@ -644,8 +726,13 @@ def moveFile() {
         return renderResponse(400, "Cannot move dashboard file: ${DASHBOARD_FILENAME}")
     }
 
+    def files
     try {
-        def files = listHubFiles()
+        files = listHubFiles()
+    } catch (Exception e) {
+        return renderResponse(500, "Could not list files: ${e.message}")
+    }
+    try {
         def folderNames = folderNamesIn(files)
         String toFolder = targetFolder ? targetFolder.replaceAll(' ', getSpaceChar()) : null
         if (toFolder && !folderNames.contains(toFolder)) {
@@ -682,12 +769,15 @@ def moveFile() {
 }
 
 // API endpoint: Rename file or folder
-def renameFile() {
+def renameFileNow() {
     if (!isLocalRequest()) return renderResponse(403, LOCAL_ONLY_MESSAGE)
     def params = request.JSON ?: [:]
     def oldName = params.oldName
     def newName = params.newName
-    def isFolder = params.isFolder
+    def isFolder = params.isFolder in [true, 'true']
+    String bad = notText(params, ['oldName', 'newName'])
+    if (bad) return renderResponse(400, "${bad} must be text")
+    if (!isFolder && oldName && isMarker(oldName)) return renderResponse(400, "${oldName} is a folder's marker: use the folder actions")
 
     if (!oldName || !newName) {
         return renderResponse(400, "Missing oldName or newName")
@@ -698,8 +788,13 @@ def renameFile() {
 
     logDebug("Renaming ${isFolder ? 'folder' : 'file'}: ${oldName} to ${newName}")
 
+    def allFiles
     try {
-        def allFiles = listHubFiles()
+        allFiles = listHubFiles()
+    } catch (Exception e) {
+        return renderResponse(500, "Could not list files: ${e.message}")
+    }
+    try {
         def folderNames = folderNamesIn(allFiles)
         Map<String, Long> sizes = sizesOf(allFiles)
         if (isFolder) {
@@ -707,8 +802,8 @@ def renameFile() {
         }
         // Rename a file, keeping it in its folder
         String folder = folderOf(oldName, folderNames)
-        String prefix = folder ? FOLDER_PREFIX + folder + "_" : ""
-        String baseName = (prefix && newName.startsWith(prefix)) ? newName.substring(prefix.length()) : newName
+        // newName is the file's name inside its folder, never with the folder's prefix: a name may itself start like one
+        String baseName = newName
         if (!isValidName(baseName)) {
             return renderResponse(400, "Invalid file name: ${newName} (allowed: ${NAME_RULE})")
         }
@@ -737,8 +832,10 @@ def renameFile() {
 }
 
 // Renames a folder: new marker first, then each file, old marker last. A file that fails stays in the old folder,
-// both folders stay listed and the reply names it. state.folderRename records the pair until it completes, so the
-// same rename, or the one back, can run again to finish it; any other existing name is refused.
+// both folders stay listed and the reply names it. The new marker says which folder it was renamed from until the
+// rename completes, so the same rename, or the one back, can run again to finish it; any other existing name is refused.
+@Field static String RENAMED_FROM = "Folder renamed from "
+
 def renameFolder(String oldName, String newName, allFiles, List<String> folderNames, Map<String, Long> sizes) {
     if (!isValidFolderName(newName)) {
         return renderResponse(400, "Invalid folder name: ${newName} (allowed: ${FOLDER_NAME_RULE})")
@@ -746,22 +843,26 @@ def renameFolder(String oldName, String newName, allFiles, List<String> folderNa
     if (!folderNames.contains(oldName)) {
         return renderResponse(404, "Folder not found: ${oldName}")
     }
-    def pending = state.folderRename
-    boolean resuming = pending && ((pending.from == oldName && pending.to == newName) || (pending.from == newName && pending.to == oldName))
+    boolean resuming = folderNames.contains(newName) &&
+        (markerText(newName) == RENAMED_FROM + oldName || markerText(oldName) == RENAMED_FROM + newName)
     if (folderNames.contains(newName) && !resuming) {
         return renderResponse(409, "Folder already exists: ${newName}")
     }
-    def oldMarker = "${FOLDER_PREFIX}${oldName}${FOLDER_NAME_SUFFIX}"
-    def newMarker = "${FOLDER_PREFIX}${newName}${FOLDER_NAME_SUFFIX}"
-    state.folderRename = [from: oldName, to: newName]
+    def taken = filesTakenBy(newName, allFiles, folderNames)
+    if (taken) {
+        return renderResponse(409, "Top-level files would move into folder ${newName}: ${taken.join(', ')}; rename them first")
+    }
+    def oldMarker = markerName(oldName)
+    def newMarker = markerName(newName)
     if (!folderNames.contains(newName)) {
-        byte[] marker = "Folder created: ${new Date()}".getBytes("UTF-8")
+        byte[] marker = (RENAMED_FROM + oldName).getBytes("UTF-8")
         try {
             safeUploadHubFile(newMarker, marker)
         } catch (Exception e) {
             return renderResponse(500, "Could not write ${newMarker}: ${e.message}")
         }
         if (!readsBack(newMarker, marker.length)) {
+            deleteQuietly(newMarker)
             return renderResponse(500, "Could not write ${newMarker}")
         }
         folderNames = folderNames + [newName]
@@ -774,7 +875,15 @@ def renameFolder(String oldName, String newName, allFiles, List<String> folderNa
         String target = nameIn(newName, baseName, folderNames)
         def failure
         try {
-            failure = target ? copyThenDelete(file.name, target, sizes) : [409, notInFolderMessage(newName, baseName, folderNames)]
+            if (!target) {
+                failure = [409, notInFolderMessage(newName, baseName, folderNames)]
+            } else if (resuming && sizes.containsKey(target) && sizes[target] == sizes[file.name] && sameContent(file.name, target)) {
+                // Copied by the interrupted run, original not deleted: only the delete is left
+                safeDeleteHubFile(file.name)
+                sizes.remove(file.name)
+            } else {
+                failure = copyThenDelete(file.name, target, sizes)
+            }
         } catch (Exception e) {
             failure = [500, "${file.name}: ${e.message}"]
         }
@@ -789,9 +898,39 @@ def renameFolder(String oldName, String newName, allFiles, List<String> folderNa
     } catch (Exception e) {
         return renderResponse(500, "Files moved to ${newName}, but could not delete ${oldMarker}: ${e.message}")
     }
-    state.remove('folderRename')
+    try {
+        // A plain marker: a later folder of the old name must not read as this rename's other half
+        safeUploadHubFile(newMarker, "Folder created: ${new Date()}".getBytes("UTF-8"))
+    } catch (Exception e) {
+        log.warn "Folder ${newName}: could not rewrite its marker: ${e.message}"
+    }
     return renderResponse(200, "Folder and contents renamed successfully")
 }
+
+// The hub runs requests in parallel, and File Manager has no lock or atomic create: two changes that interleave
+// can overwrite or delete each other's files (two renames to one name). Changes take turns, across every instance
+// of the app, since the files are the hub's; listings and downloads don't wait. singleThreaded would also queue
+// reads behind long folder renames and uploads, and drop any call that waits past 120 s without a reply.
+@Field static final Semaphore CHANGE_TURN = new Semaphore(1)
+
+def oneChangeAtATime(Closure change) {
+    if (!isLocalRequest()) return renderResponse(403, LOCAL_ONLY_MESSAGE)
+    if (!CHANGE_TURN.tryAcquire(60, TimeUnit.SECONDS)) {
+        return renderResponse(503, "Another change is still running; try again")
+    }
+    try {
+        return change()
+    } finally {
+        CHANGE_TURN.release()
+    }
+}
+
+def uploadFile() { oneChangeAtATime { uploadFileNow() } }
+def deleteFile() { oneChangeAtATime { deleteFileNow() } }
+def createFolder() { oneChangeAtATime { createFolderNow() } }
+def deleteFolder() { oneChangeAtATime { deleteFolderNow() } }
+def moveFile() { oneChangeAtATime { moveFileNow() } }
+def renameFile() { oneChangeAtATime { renameFileNow() } }
 
 // Hubitat's cloud relay (cloud.hubitat.com) serves every app endpoint with the same access token,
 // whatever the app's own links show. File Manager+ is local only, so relayed requests are refused.
