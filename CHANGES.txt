@@ -72,3 +72,8 @@
 - Chromecast+: Refresh Devices no longer adds a duplicate device for a Cast group that moved
 - Chromecast+: a command sent while a device is briefly unreachable plays once it's back
 - Chromecast+: a device that drops off the network is retried after 30 s instead of 5 min
+
+12/24
+- Life360+: set up separate Place Alerts, each with its own members, places and events
+- Life360+: limit a Place Alert to certain days, times or hub modes
+- Life360+: a Place Alert can have its own notify devices and messages
