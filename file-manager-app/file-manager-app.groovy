@@ -118,15 +118,14 @@ def initialize() {
 // Used instead of spaces in filenames/folders for Hubitat compatibility
 def getSpaceChar() { return '.' }
 
-// The stored files, without the hub's own File Manager folders (app code cannot reach their files).
-// Throws when the hub cannot list them: a decision to write or delete must not rest on an empty list.
+// List files; throws on failure (never an empty list)
 List listHubFiles() {
     def files = getHubFiles()
     if (files == null) throw new IllegalStateException("The hub did not list its files")
     return files.findAll { it.type == null || it.type == 'file' }
 }
 
-// The stored files for display: an empty list when the hub cannot list them
+// List files for display; empty on failure
 def getAllFiles() {
     try {
         return listHubFiles()
@@ -171,17 +170,17 @@ def sortFiles(files) {
     return sortedFiles
 }
 
-// The hub stores only these characters: uploadHubFile skips any other name without an error
+// Characters the hub can store
 static boolean isValidName(String name) {
     return name && !name.startsWith('.') && name ==~ /[A-Za-z0-9._-]+/
 }
 
-// '_' separates a folder's name from its files' names, so new folder names leave it out
+// No '_' in new folder names
 static boolean isValidFolderName(String name) {
     return isValidName(name) && !name.contains('_')
 }
 
-// A folder's marker: folder_<name>_folder.marker, with a name of at least one character
+// Folder marker: folder_<name>_folder.marker
 static boolean isMarker(String name) {
     return name.length() > FOLDER_PREFIX.length() + FOLDER_NAME_SUFFIX.length() &&
         name.startsWith(FOLDER_PREFIX) && name.endsWith(FOLDER_NAME_SUFFIX)
@@ -191,20 +190,18 @@ static String markerFolder(String marker) {
     return marker.substring(FOLDER_PREFIX.length(), marker.length() - FOLDER_NAME_SUFFIX.length())
 }
 
-// Names of the folders that have a marker file
+// Folder names (from marker files)
 static List<String> folderNamesIn(files) {
     return files.findAll { isMarker(it.name) }.collect { markerFolder(it.name) }
 }
 
-// The folder a stored file belongs to, or null for a top-level file.
-// Folder names created before '_' was refused can share a start (a, a_b): the longest match wins.
+// Folder of a file (longest match), or null
 static String folderOf(String fileName, List<String> folderNames) {
     def matches = folderNames.findAll { fileName.startsWith(FOLDER_PREFIX + it + "_") }
     return matches ? matches.max { it.length() } : null
 }
 
-// The stored name of baseName in folder (null: top level), or null when that name would read as a marker
-// or as a file of another folder: with old folders a and a_b, b_x.txt in a is stored as folder_a_b_x.txt, a file of a_b.
+// Stored name in folder, or null if it would collide
 static String nameIn(String folder, String baseName, List<String> folderNames) {
     String name = folder ? FOLDER_PREFIX + folder + "_" + baseName : baseName
     return (!isMarker(name) && folderOf(name, folderNames) == folder) ? name : null
@@ -216,12 +213,12 @@ static String notInFolderMessage(String folder, String baseName, List<String> fo
     return other ? "${baseName} would be stored as ${name}, a file of folder ${other}" : "${name} would be read as a folder"
 }
 
-// The first of these request fields that is present but not text, else null
+// First field present but not a string, or null
 static String notText(Map p, List<String> fields) {
     return fields.find { p[it] != null && !(p[it] instanceof String) }
 }
 
-// Top-level files a new folder of this name would take in: their names start with folder_<name>_
+// Top-level files a new folder would capture
 static List<String> filesTakenBy(String name, files, List<String> folderNames) {
     if (folderNames.contains(name)) return []
     def withNew = folderNames + [name]
@@ -232,7 +229,7 @@ static String markerName(String folder) {
     return FOLDER_PREFIX + folder + FOLDER_NAME_SUFFIX
 }
 
-// A folder's marker text, or null when it cannot be read
+// Marker text, or null if unreadable
 String markerText(String folder) {
     try {
         byte[] bytes = downloadHubFile(markerName(folder))
@@ -242,7 +239,7 @@ String markerText(String folder) {
     }
 }
 
-// True when both files hold the same bytes
+// Same bytes in both files
 boolean sameContent(String a, String b) {
     try {
         byte[] x = downloadHubFile(a)
@@ -253,22 +250,20 @@ boolean sameContent(String a, String b) {
     }
 }
 
-// Stored file name -> size in bytes
+// File name -> size
 static Map<String, Long> sizesOf(files) {
     Map<String, Long> sizes = [:]
     files.each { sizes[it.name as String] = (it.size as String).toLong() }
     return sizes
 }
 
-// Stored name for an uploaded file: spaces become getSpaceChar(), a folder adds its prefix
+// Stored name for an upload
 String storedName(String filename, String folder) {
     String name = filename.replaceAll(' ', getSpaceChar())
     return folder ? FOLDER_PREFIX + folder.replaceAll(' ', getSpaceChar()) + "_" + name : name
 }
 
-// Copies a file to a new name and deletes the original only once the copy reads back whole.
-// sizes is a listing taken by the caller (name -> size); it is updated when the copy is done.
-// Returns null when done, else [status, message]; the original is kept in every failure.
+// Copy, verify, then delete; null or [status, message]
 def copyThenDelete(String from, String to, Map<String, Long> sizes) {
     if (sizes.containsKey(to)) return [409, "${to} already exists"]
     Long size = sizes[from]
@@ -296,7 +291,7 @@ def copyThenDelete(String from, String to, Map<String, Long> sizes) {
     return null
 }
 
-// True when the file reads back with this many bytes
+// File reads back at this length
 boolean readsBack(String name, int length) {
     try {
         byte[] bytes = downloadHubFile(name)
@@ -361,8 +356,7 @@ def createFolder(String folderName) {
 }
 
 // Delete a folder and all its contents
-// This deletes ALL files in the folder (files with the folder's prefix), then the marker file.
-// Returns the number of files deleted, or -1 when the listing or a delete failed (the marker then stays).
+// Files first, marker last; count or -1
 def deleteFolder(String folderName) {
     try {
         def allFiles = listHubFiles()
@@ -537,7 +531,7 @@ def uploadFileNow() {
     if (target == DASHBOARD_FILENAME) {
         return renderResponse(400, "Cannot replace dashboard file: ${DASHBOARD_FILENAME}")
     }
-    // replace: false (the dashboard sends it when it had to change the name) refuses an existing file
+    // replace: false refuses an existing file
     if (params.replace in [false, 'false'] && files.any { it.name == target }) {
         return renderResponse(409, "${target} already exists")
     }
@@ -603,11 +597,11 @@ def downloadFile() {
         try {
             bytes = safeDownloadHubFile(filename)
         } catch (Exception e) {
-            // Firmware differs on a missing file (null or NoSuchFileException); the listing decides below
+            // Varies by firmware; listing decides
             bytes = null
         }
         if (bytes == null) {
-            // No bytes: the listing tells a missing or empty file from one that could not be read
+            // Missing, empty or unreadable: check the listing
             Long size = sizesOf(listHubFiles())[filename]
             if (size == null) return renderResponse(404, "File not found: ${filename}")
             if (size != 0) return renderResponse(500, "Could not read ${filename}")
@@ -802,7 +796,7 @@ def renameFileNow() {
         }
         // Rename a file, keeping it in its folder
         String folder = folderOf(oldName, folderNames)
-        // newName is the file's name inside its folder, never with the folder's prefix: a name may itself start like one
+        // newName is used as given
         String baseName = newName
         if (!isValidName(baseName)) {
             return renderResponse(400, "Invalid file name: ${newName} (allowed: ${NAME_RULE})")
@@ -831,11 +825,9 @@ def renameFileNow() {
     }
 }
 
-// Renames a folder: new marker first, then each file, old marker last. A file that fails stays in the old folder,
-// both folders stay listed and the reply names it. The new marker says which folder it was renamed from until the
-// rename completes, so the same rename, or the one back, can run again to finish it; any other existing name is refused.
 @Field static String RENAMED_FROM = "Folder renamed from "
 
+// Rename a folder; rerun to finish a partial rename
 def renameFolder(String oldName, String newName, allFiles, List<String> folderNames, Map<String, Long> sizes) {
     if (!isValidFolderName(newName)) {
         return renderResponse(400, "Invalid folder name: ${newName} (allowed: ${FOLDER_NAME_RULE})")
@@ -878,7 +870,7 @@ def renameFolder(String oldName, String newName, allFiles, List<String> folderNa
             if (!target) {
                 failure = [409, notInFolderMessage(newName, baseName, folderNames)]
             } else if (resuming && sizes.containsKey(target) && sizes[target] == sizes[file.name] && sameContent(file.name, target)) {
-                // Copied by the interrupted run, original not deleted: only the delete is left
+                // Copied by an interrupted run
                 safeDeleteHubFile(file.name)
                 sizes.remove(file.name)
             } else {
@@ -899,7 +891,7 @@ def renameFolder(String oldName, String newName, allFiles, List<String> folderNa
         return renderResponse(500, "Files moved to ${newName}, but could not delete ${oldMarker}: ${e.message}")
     }
     try {
-        // A plain marker: a later folder of the old name must not read as this rename's other half
+        // Plain marker: rename complete
         safeUploadHubFile(newMarker, "Folder created: ${new Date()}".getBytes("UTF-8"))
     } catch (Exception e) {
         log.warn "Folder ${newName}: could not rewrite its marker: ${e.message}"
@@ -907,10 +899,7 @@ def renameFolder(String oldName, String newName, allFiles, List<String> folderNa
     return renderResponse(200, "Folder and contents renamed successfully")
 }
 
-// The hub runs requests in parallel, and File Manager has no lock or atomic create: two changes that interleave
-// can overwrite or delete each other's files (two renames to one name). Changes take turns, across every instance
-// of the app, since the files are the hub's; listings and downloads don't wait. singleThreaded would also queue
-// reads behind long folder renames and uploads, and drop any call that waits past 120 s without a reply.
+// One change at a time, all instances; reads don't wait (singleThreaded would block them)
 @Field static final Semaphore CHANGE_TURN = new Semaphore(1)
 
 def oneChangeAtATime(Closure change) {
