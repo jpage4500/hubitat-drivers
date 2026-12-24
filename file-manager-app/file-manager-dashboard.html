@@ -964,8 +964,8 @@
                     const base64Content = e.target.result.split(',')[1];
                     const filename = toHubChars(file.name, false);
                     const body = {filename: filename, content: base64Content, folder: currentFolder};
-                    // Name was changed: don't overwrite a file that already has it
-                    if (filename !== file.name) body.replace = false;
+                    // Name will be stored changed (the app turns spaces into '.'): don't overwrite a file that already has it
+                    if (filename.replace(/ /g, '.') !== file.name) body.replace = false;
                     fetch(`${API_BASE}/upload?access_token=${accessToken}`, {
                         method: 'POST',
                         headers: {'Content-Type': 'application/json'},
