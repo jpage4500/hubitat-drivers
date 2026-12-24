@@ -1,11 +1,11 @@
 {
   "packageName": "Google Chromecast+",
   "author": "Joe Page",
-  "version": "1.0.17",
+  "version": "1.0.18",
   "minimumHEVersion": "2.1.9",
   "dateReleased": "2026-07-05",
   "communityLink": "https://community.hubitat.com/t/release-hd-android-dashboard/41674",
-  "releaseNotes": "- cast images (.jpg, .png, .gif, .webp) to displays such as a Nest Hub\n- new showImage command shows a picture for a set time, with an optional volume (thanks @youzer-name)",
+  "releaseNotes": "- Cast groups that move to another speaker no longer go silent (thanks @youzer-name)\n- Refresh Devices no longer adds a duplicate device for a Cast group that moved\n- commands sent while a device is briefly unreachable play once it's back\n- devices that drop off the network are retried after 30 seconds instead of 5 minutes",
   "apps": [
     {
       "id": "8f2ca643-8da9-4001-bea6-e0310ab85f8a",
