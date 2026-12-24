@@ -1,7 +1,6 @@
 import groovy.json.JsonOutput
 import groovy.transform.Field
 import java.nio.file.AccessDeniedException
-import java.nio.file.NoSuchFileException
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 
@@ -248,7 +247,7 @@ boolean sameContent(String a, String b) {
     try {
         byte[] x = downloadHubFile(a)
         byte[] y = downloadHubFile(b)
-        return x != null && y != null && x.length == y.length && Arrays.equals(x, y)
+        return x != null && y != null && x == y
     } catch (Exception e) {
         return false
     }
@@ -603,8 +602,9 @@ def downloadFile() {
         byte[] bytes
         try {
             bytes = safeDownloadHubFile(filename)
-        } catch (NoSuchFileException e) {
-            return renderResponse(404, "File not found: ${filename}")
+        } catch (Exception e) {
+            // Firmware differs on a missing file (null or NoSuchFileException); the listing decides below
+            bytes = null
         }
         if (bytes == null) {
             // No bytes: the listing tells a missing or empty file from one that could not be read
