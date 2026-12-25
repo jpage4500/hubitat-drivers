@@ -1,5 +1,10 @@
 # Life360+ Changelog
 
+## 5.4.0
+
+- **Place Alerts are now a list:** add as many as you like, each with its own members, places, and arrives or leaves. Your existing setup becomes the first alert.
+- **Optional limits per alert:** certain days and times or hub modes, its own notify devices, and its own messages.
+
 ## 5.3.0
 
 - **New Place Alerts:** a notification when someone arrives at or leaves a Life360 Place. Open it from the main page.
