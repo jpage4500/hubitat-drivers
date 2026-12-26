@@ -971,6 +971,7 @@
     function handleUploadFiles(files) {
         const fileArray = Array.from(files);
         if (fileArray.length === 0) return;
+        const folder = currentFolder;   // the user may open another folder during the upload
 
         // Show persistent alert for upload progress
         let alert = document.createElement('div');
@@ -1015,7 +1016,7 @@
                 reader.onload = function (e) {
                     const base64Content = e.target.result.split(',')[1];
                     const filename = toHubChars(file.name, false);
-                    const body = {filename: filename, content: base64Content, folder: currentFolder};
+                    const body = {filename: filename, content: base64Content, folder: folder};
                     // Name will be stored changed (the app turns spaces into '.'): ask before replacing a file that already has it
                     if (filename.replace(/ /g, '.') !== file.name) body.replace = false;
                     sendUpload(body)

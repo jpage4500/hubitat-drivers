@@ -99,4 +99,5 @@
 - File Manager+: deleting a folder that doesn't exist answers "not found"
 
 12/26
-- File Manager+: a failed upload no longer leaves a broken file on the hub
+- File Manager+: a failed upload of a new file no longer leaves a broken copy on the hub
+- File Manager+: fixed uploads going to another folder opened before they finished
