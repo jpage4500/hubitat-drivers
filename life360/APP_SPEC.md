@@ -431,7 +431,7 @@ The settings list (names, types, defaults) is in [STATE_REFERENCE.md](STATE_REFE
 STEP 1 token (**Check Token**) → STEP 2 circle (**Fetch Circles**) → STEP 3 HOME (**Fetch Places**) →
 STEP 4 members (**Fetch Members**) → STEP 5 **Fetch Locations** (shows the age of the last success).
 
-Four pages:
+Five pages:
 
 - **Main:** the steps inline until setup is complete (app installed, every step filled in, HOME still in the
   fetched places, a successful fetch, no expired token). After that a status line (circle, home, member
@@ -441,7 +441,7 @@ Four pages:
   Notifications (token-expiry alerts — kept on the main page because they only help if set up before the
   token expires), Map View (link only), and a link to Advanced Settings.
 - **Setup:** STEP 1–5, for changes after setup is complete.
-- **Place Alerts:** see §15.
+- **Place Alerts**, and **Place Alert** for one alert in its list: see §15.
 - **Advanced Settings:** Units, Map Provider (Google Maps API key), Logging, and Troubleshooting (Force Update,
   Log Raw API Diagnostics, Collect Timing Stats).
 
@@ -649,8 +649,29 @@ is a candidate stop; compare its length with the window.
 
 ## 15. Place Alerts
 
-A notification when a watched member arrives at or leaves a watched Life360 Place. Off by default
+A notification when a member arrives at or leaves a Life360 Place. Off by default
 (`placeAlertsEnabled`). Places come from `state.places`, the same list STEP 3 uses, so Home is offered too.
+
+**A list of alerts.** Each has members, events (arrives, leaves) and places, all multi-select, and any
+combination of them matches. Optional limits: days and times or hub modes, its own notify devices (else
+`placeAlertDevices`), its own messages, and on/off. An alert missing members, events or places shows "Not
+finished" and never matches.
+
+- **Storage:** the ids in display order are in `state.placeAlertIds`; each alert's settings are
+  `pa<id>_<name>` (`PLACE_ALERT_SETTINGS`). `placeAlert(id)` reads them into one Map.
+- **Pages:** `placeAlertsPage` lists the alerts, each linking to `placeAlertPage` with `alertId` in `params`.
+  The Add link carries the next free id, and opening it creates the alert, so a re-render can't create a second.
+  `state.placeAlertEdit` keeps the open id, because params may not come back on a re-render and Copy moves to
+  the new alert without a link.
+- **Remove** takes the id off the list; the settings stay until the list page opens, so Undo works. The list
+  page also drops alerts that were added but never given a member or place (`tidyPlaceAlerts`).
+- **From 5.3.0:** the single setup (`placeAlertMembers`, `placeAlertPlaces`, `placeAlertWhen`) becomes alert 1
+  the first time the list is read (`convertSinglePlaceAlert`), by a poll or a page.
+- **Matching** is in one place, `matchingPlaceAlerts()`. Limits use the time and hub mode of the actual arrival
+  or departure, so the mode is stored with a held alert: arriving home often changes the mode before the alert
+  is sent. A time range past midnight belongs to the day it starts.
+- **One notification per device:** when several alerts match, the higher one in the list decides a shared
+  device's message (`sendPlaceAlerts`).
 
 **Detection is done in Hubitat, not by Life360.** `checkPlaceAlerts()` runs after each changed location
 reaches the device (`onLocationResponse`, after `notifyChildDevice`), so unchanged-etag polls cost nothing.
@@ -661,7 +682,7 @@ It measures the distance from the fix to each place's lat/lng and compares it wi
 - **A rough fix decides nothing:** with `accuracy` above `max(radius, 100 m)` the previous answer for that
   place stands.
 - **Every place, every member:** `placesIn-<memberId>` tracks all places for every member, not only the
-  watched ones, so adding a place or member to the watch lists while someone is already there sends nothing.
+  ones in an alert, so adding or changing an alert while someone is already there sends nothing.
 - **First fix is silent:** a member with no `placesIn-` key yet (Place Alerts just turned on, a new member)
   is recorded without alerts. Done with Place Alerts off clears the keys, so turning it back on starts fresh
   instead of comparing against old positions.
@@ -679,11 +700,11 @@ over with the time the member actually arrived or left:
   sends neither alert, so driving past a place is silent.
 - **Ignore Short Trips** (`placeAlertShortTrip`, default 2 min) holds a leave. Coming back first drops it and
   sends neither alert.
-- An alert is held even when its kind is off in Alert When, so the opposite one is skipped too.
+- An alert is held even when no alert asks for its kind, so the opposite one is skipped too.
 - **The wait always outlasts the member's next poll** (`placeWaitMs`: at least the poll interval + 30 s).
   Otherwise, with 5-minute polls a 2-minute wait would end before the app could see the member had moved on.
 - Held alerts are stored per member because replies for two members can be handled at the same moment, and a
-  shared map would lose one of them. `placeAlertWanted()` checks the settings again when an alert is sent.
+  shared map would lose one of them. `matchingPlaceAlerts()` checks the settings again when an alert is sent.
 - `scheduleSlowTimer()`'s `unschedule()` cancels the flush job, so it re-arms it. The slow tick also sends any
   held alert more than 15 s late, in case one member's reply replaced the job armed by another's.
 
@@ -692,11 +713,11 @@ added recently in the Life360 app; v6 returns them all with the same ids. Setup 
 for installs without Place Alerts. Place Alerts' **Refresh Places** button (`refreshPlacesFromV6`) and, while
 Place Alerts is on, each roster refresh (§4.2, `refreshPlacesInBackground`, async) read v6 and store the
 places in the v3 shape (`parseV6Places`). A changed list forces the next device update, so anyone already at a
-new place is recorded before it can be watched. An error or an empty list keeps the current one.
+new place is recorded before it can be in an alert. An error or an empty list keeps the current one.
 
 **Messages:** `%name%` (first name), `%place%`, `%time%` (hub time zone) in `placeArriveMsg` /
-`placeLeaveMsg`, sent with `deviceNotification` to `placeAlertDevices`, which is separate from the token-expiry
+`placeLeaveMsg`, or the alert's own, sent with `deviceNotification`. The devices are separate from the token-expiry
 devices. Each alert is logged at info (the member and place IDs instead when names are hidden in logs) and
-kept in `placeAlertLog` (last 5) for the page's Status section. **Send Test Alert** sends the arrive message
-for the first watched member and place, with " (test)" added.
+kept in `placeAlertLog` (last 5) for the page's Status section. **Send Test Alert** on an alert's page sends its
+message (arrive, unless it only watches leaving) for its first member and place, with " (test)" added.
 

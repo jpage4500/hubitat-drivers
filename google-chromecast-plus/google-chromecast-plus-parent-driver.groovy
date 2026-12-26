@@ -83,18 +83,30 @@ def createChild(String dni, String label, String ip, String port, String uuid = 
         }
     }
     String oldIp = child.getDataValue("ip")
+    String oldPort = child.getDataValue("port")
     child.updateDataValue("ip", ip)
     child.updateDataValue("port", port ?: "8009")
     if (uuid) child.updateDataValue("uuid", uuid)
     if (deviceType) child.updateDataValue("deviceType", deviceType)
     child.setDebug(state.debug == true)
-    // only (re)initialize on first create or when the target IP changed. re-initializing a healthy child tears
+    // only (re)initialize on first create or when the target address changed (a Cast group that moves to another
+    // member speaker can change port as well as IP). re-initializing a healthy child tears
     // down its live connection and resets "online since"; the app calls createChild for every device on each
     // Done, so the old unconditional init was a major source of connection churn. (reboots re-init via the
     // Initialize capability, so existing children still recover without this.)
-    if (isNew || (ip && ip != oldIp)) child.initialize()
+    if (isNew || (ip && ip != oldIp) || (port && port != oldPort)) child.initialize()
     runIn(3, "recomputeSummary")
     return child
+}
+
+// the app is looking for an offline child at another address: point it there and have it try, without the reset (and
+// the status events) of initialize()
+def tryChildAddress(String dni, String ip, String port) {
+    def child = getChildDevice(dni)
+    if (!child) return
+    child.updateDataValue("ip", ip)
+    child.updateDataValue("port", port ?: "8009")
+    child.tryAddress()
 }
 
 def deleteChild(String dni) {
@@ -172,6 +184,12 @@ private void speakTo(kids, text, volume, voice, String what, Integer total = nul
 // ============================================================================
 // children call this when their status changes
 def childStatusChanged() { runIn(1, "recomputeSummary") }
+
+// a child couldn't be reached (it just went offline, or an address the app had it try was wrong): have the app look for
+// it at the next address now (a Cast group Google moved to another speaker) rather than at its next poll
+def childWentOffline(String dni) {
+    try { parent?.relocateNow(dni) } catch (e) { logDebug "childWentOffline: ${e.message}" }
+}
 
 def recomputeSummary() {
     def kids = getChildDevices()

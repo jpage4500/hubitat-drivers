@@ -68,6 +68,17 @@
 - Chromecast+: a picture that fails to load no longer cuts off an announcement
 - Chromecast+: a timed picture that fails to load no longer leaves a blank cast screen
 - Chromecast+: a picture shown during an announcement no longer leaves the volume changed
+- Chromecast+: a Cast group that moves to another speaker no longer goes silent
+- Chromecast+: Refresh Devices no longer adds a duplicate device for a Cast group that moved
+- Chromecast+: a command sent while a device is briefly unreachable plays once it's back
+- Chromecast+: a device that drops off the network is retried after 30 s instead of 5 min
+
+12/24
+- Life360+: set up separate Place Alerts, each with its own members, places and events
+- Life360+: limit a Place Alert to certain days, times or hub modes
+- Life360+: a Place Alert can have its own notify devices and messages
+
+12/25
 - File Manager+: fixed renames and moves deleting a file when the new name had accents or symbols
 - File Manager+: uploads with accents or symbols in the name are no longer dropped
 - File Manager+: fixed folders named alike (a and a_b) mixing up or deleting each other's files

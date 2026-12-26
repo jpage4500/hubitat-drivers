@@ -34,6 +34,11 @@ import java.util.concurrent.ConcurrentHashMap
 @Field static final double EARTH_RADIUS_M                  = 6372800d  // mean Earth radius, same value as the driver's haversine
 @Field static final String PLACE_ARRIVE_MSG                = "%name% arrived at %place%"
 @Field static final String PLACE_LEAVE_MSG                 = "%name% left %place%"
+@Field static final Map    PLACE_ALERT_EVENTS              = [arrive: "Arrives", leave: "Leaves"]
+@Field static final Map    PLACE_ALERT_DAYS                = ["1": "Monday", "2": "Tuesday", "3": "Wednesday", "4": "Thursday", "5": "Friday", "6": "Saturday", "7": "Sunday"]
+// Settings of one Place Alert (name -> input type), stored as "pa<id>_<name>". Used to copy and remove an alert.
+@Field static final Map    PLACE_ALERT_SETTINGS            = [members: "enum", events: "enum", places: "enum", limit: "enum", days: "enum", from: "time", to: "time", modes: "mode",
+                                                              devices: "capability.notification", arriveMsg: "text", leaveMsg: "text", on: "bool"]
 
 // Per-member state key prefixes, by scope. SESSION keys (backoff) are dropped on auth failure
 // and reboot (clearSessionCache); IDENTITY keys, including etags, outlive both. Removing a member drops
@@ -86,6 +91,7 @@ preferences {
     page(name: "setupPage")
     page(name: "advancedPage")
     page(name: "placeAlertsPage")
+    page(name: "placeAlertPage")
 }
 
 mappings {
@@ -169,11 +175,13 @@ def mainPage() {
 }
 
 /**
- * Place Alerts: a notification when a watched member arrives at or leaves a watched Life360 Place.
+ * Place Alerts: the list of alerts, each opening placeAlertPage, then the settings they all share.
  * Detection runs in checkPlaceAlerts() on every new location fix.
  */
 def placeAlertsPage() {
     consumeButtonResults()
+    if (state.placeAlertIds != null) tidyPlaceAlerts()   // null: the earlier single setup is converted below, and its settings may not be readable until the next render
+    List alerts = placeAlerts()
     dynamicPage(name: "placeAlertsPage", title: "Place Alerts") {
         section() {
             applyNote()
@@ -181,28 +189,23 @@ def placeAlertsPage() {
         section(header("Place Alerts") + scrollToTopOnOpen("placeAlertsPage")) {
             paragraph "<small style='color:#666'>Get a notification when a member arrives at or leaves a Life360 Place. Create places and set their size in the Life360 app.</small>"
             input(name: "placeAlertsEnabled", type: "bool", defaultValue: false, submitOnChange: true, title: "Enable Place Alerts")
+            if (settings.placeAlertsEnabled) {
+                alerts.each { alert ->
+                    href name: "placeAlertHref${alert.id}", page: "placeAlertPage", params: [alertId: alert.id], title: linkText(placeAlertTitle(alert)), description: linkText(placeAlertDetail(alert))
+                }
+                int nextId = ((alerts*.id).max() ?: 0) + 1
+                href name: "placeAlertAddHref", page: "placeAlertPage", params: [alertId: nextId], title: "+ Add an Alert", description: "Choose members, when to alert, and places"
+                if (alerts.size() > 1) paragraph "<small style='color:#666'>If one arrival matches two alerts, each device is notified once, with the message from the higher alert.</small>"
+            }
         }
 
         if (settings.placeAlertsEnabled) {
-            section(header("What to Watch")) {
-                Map placeOptions = (state.places ?: []).collectEntries { [it.id, it.name] }.sort { a, b -> a.value <=> b.value }
-                input(name: "placeAlertPlaces", type: "enum", title: "Places", multiple: true, required: false, options: placeOptions, submitOnChange: true, width: 6)
-                input("refreshPlacesBtn", "button", title: "Refresh Places")
-                if (state.placesRefreshStatus) paragraph state.placesRefreshStatus
-                paragraph "<small style='color:#666'>${placeOptions.size()} places in Life360. New places show up here within about 15 minutes, or tap Refresh Places.</small>"
-                input(name: "placeAlertMembers", type: "enum", title: "Members", multiple: true, required: false, options: trackedMemberOptions(), submitOnChange: true, width: 6)
-                input(name: "placeAlertWhen", type: "enum", title: "Alert When", defaultValue: "both", width: 6, options: ["both": "Arrives and leaves", "arrive": "Arrives", "leave": "Leaves"])
-            }
-
-            section(header("Send To")) {
+            section(header("Used by Every Alert")) {
                 input(name: "placeAlertDevices", type: "capability.notification", title: "Notify Devices", multiple: true, required: false, submitOnChange: true, width: 6)
-                paragraph ""   // full-width spacer: the messages start on their own row, below the device selector
+                paragraph "<small style='color:#666'>An alert can pick its own devices instead.</small>"   // full width: the messages start on their own row
                 input(name: "placeArriveMsg", type: "text", title: "Arrive Message", defaultValue: PLACE_ARRIVE_MSG, required: false, submitOnChange: true, width: 6)
                 input(name: "placeLeaveMsg", type: "text", title: "Leave Message", defaultValue: PLACE_LEAVE_MSG, required: false, submitOnChange: true, width: 6)
                 paragraph "<small style='color:#666'>Fill-ins: %name% (the member's first name), %place%, %time%</small>"
-            }
-
-            section(header("False Alerts")) {
                 input(name: "placeAlertShortStop", type: "enum", title: "Ignore Short Stops", defaultValue: "2", width: 6, options: ["0": "Off", "1": "1 minute", "2": "2 minutes", "5": "5 minutes", "10": "10 minutes"])
                 paragraph "<small style='color:#666'>If a member leaves a place within this time of arriving, no alerts are sent. This stops driving past a place from sending false alerts. Arrive alerts wait this long before they're sent.</small>"
                 input(name: "placeAlertShortTrip", type: "enum", title: "Ignore Short Trips", defaultValue: "2", width: 6, options: ["0": "Off", "1": "1 minute", "2": "2 minutes", "5": "5 minutes", "10": "10 minutes"])
@@ -211,8 +214,77 @@ def placeAlertsPage() {
 
             section(header("Status")) {
                 paragraph placeStatusHtml()
-                input("placeAlertTestBtn", "button", title: "Send Test Alert")
-                if (state.placeAlertTestStatus) paragraph state.placeAlertTestStatus
+            }
+        }
+    }
+}
+
+/**
+ * One Place Alert: who, when and where, then optional limits, devices and messages. Opened from
+ * placeAlertsPage with the alert's id; an id not in the list yet starts a new alert.
+ */
+def placeAlertPage(params) {
+    consumeButtonResults()
+    Integer id = openedPlaceAlertId(params)
+    boolean removed = id != null && (state.placeAlertRemoved?.id as Integer) == id
+    boolean created = id != null && !removed && addPlaceAlert(id)
+    Map alert = (id != null) ? placeAlert(id) : null
+    if (created) alert.events = ["arrive"]   // the setting just written may not be readable until the next render
+
+    dynamicPage(name: "placeAlertPage", title: "Place Alert") {
+        if (alert == null) {
+            section() {
+                paragraph "Go back to Place Alerts and choose an alert."
+            }
+        } else if (removed) {
+            section(scrollToTopOnOpen("placeAlertRemoved")) {
+                paragraph "<b>Alert removed</b><br>${htmlText(placeAlertTitle(alert))}"
+                input("placeAlertUndoBtn", "button", title: "Undo")
+            }
+        } else {
+            String prefix = "pa${id}_"
+            section(scrollToTopOnOpen("placeAlertPage")) {
+                paragraph "<div style='border:1px solid #b9a3f5;background:#f6f2ff;border-radius:4px;padding:12px 16px'>" +
+                    "<div style='font-size:20px;line-height:1.3'>${htmlText(placeAlertTitle(alert))}</div>" +
+                    "<div style='color:#4d4d4d;margin-top:4px'>${htmlText(placeAlertDetail(alert))}</div></div>"
+            }
+            section(header("Who, When and Where")) {
+                Map placeOptions = (state.places ?: []).collectEntries { [it.id, it.name] }.sort { a, b -> a.value <=> b.value }
+                paragraph "<small style='color:#666'>Check one or more in each. Any match sends an alert.</small>"
+                input(name: prefix + "members", type: "enum", title: "Members", multiple: true, required: false, options: trackedMemberOptions(), submitOnChange: true, width: 4)
+                input(name: prefix + "events", type: "enum", title: "Alert When", multiple: true, required: false, defaultValue: created ? ["arrive"] : null, options: PLACE_ALERT_EVENTS, submitOnChange: true, width: 4)
+                input(name: prefix + "places", type: "enum", title: "Places", multiple: true, required: false, options: placeOptions, submitOnChange: true, width: 4)
+                input("refreshPlacesBtn", "button", title: "Refresh Places")
+                if (state.placesRefreshStatus) paragraph state.placesRefreshStatus
+                paragraph "<small style='color:#666'>${placeOptions.size()} places in Life360. New places show up here within about 15 minutes, or tap Refresh Places.</small>"
+            }
+
+            section(header("Options")) {
+                paragraph "<small style='color:#666'>You can skip all of these.</small>"
+                input(name: prefix + "limit", type: "enum", title: "Only During", defaultValue: "any", required: false, options: ["any": "Any time", "time": "Certain days and times", "mode": "Certain hub modes"], submitOnChange: true, width: 6)
+                paragraph ""   // full-width spacer: the fields for this choice start on their own row
+                if (alert.limit == "time") {
+                    input(name: prefix + "days", type: "enum", title: "Days", multiple: true, required: false, options: PLACE_ALERT_DAYS, submitOnChange: true, width: 4)
+                    input(name: prefix + "from", type: "time", title: "From", required: false, submitOnChange: true, width: 4)
+                    input(name: prefix + "to", type: "time", title: "To", required: false, submitOnChange: true, width: 4)
+                    paragraph "<small style='color:#666'>Leave Days empty for every day. This checks when the member arrived or left, not when the alert is sent. A time range can run past midnight.</small>"
+                } else if (alert.limit == "mode") {
+                    input(name: prefix + "modes", type: "mode", title: "Modes", multiple: true, required: false, submitOnChange: true, width: 6)
+                    paragraph "<small style='color:#666'>This checks the hub's mode when the member arrived or left.</small>"
+                }
+                input(name: prefix + "devices", type: "capability.notification", title: "Notify Devices", multiple: true, required: false, submitOnChange: true, width: 6)
+                paragraph "<small style='color:#666'>Leave empty to use the same devices as other alerts.</small>"
+                if (alert.events.contains("arrive")) input(name: prefix + "arriveMsg", type: "text", title: "Arrive Message", required: false, submitOnChange: true, width: 6)
+                if (alert.events.contains("leave")) input(name: prefix + "leaveMsg", type: "text", title: "Leave Message", required: false, submitOnChange: true, width: 6)
+                paragraph "<small style='color:#666'>Leave empty to use the same message as other alerts. Fill-ins: %name% (the member's first name), %place%, %time%</small>"
+                input(name: prefix + "on", type: "bool", title: "Alert Is On", defaultValue: true, submitOnChange: true)
+            }
+
+            section() {
+                input("placeAlertTestBtn", "button", title: "Send Test Alert", width: 4)
+                input("placeAlertCopyBtn", "button", title: "Copy This Alert", width: 4)
+                input("placeAlertRemoveBtn", "button", title: "Remove Alert", width: 4)
+                if (state.placeAlertStatus) paragraph state.placeAlertStatus
             }
         }
     }
@@ -395,10 +467,10 @@ private void consumeButtonResults() {
     } else {
         state.forceUpdateStatus = null
     }
-    if (state.placeAlertTestStatusPending) {
-        state.placeAlertTestStatusPending = false
+    if (state.placeAlertStatusPending) {
+        state.placeAlertStatusPending = false
     } else {
-        state.placeAlertTestStatus = null
+        state.placeAlertStatus = null
     }
     if (state.placesRefreshStatusPending) {
         state.placesRefreshStatusPending = false
@@ -522,6 +594,15 @@ def appButtonHandler(String button) {
             break
         case "placeAlertTestBtn":
             sendTestPlaceAlert()
+            break
+        case "placeAlertCopyBtn":
+            copyPlaceAlert()
+            break
+        case "placeAlertRemoveBtn":
+            removePlaceAlert()
+            break
+        case "placeAlertUndoBtn":
+            undoRemovePlaceAlert()
             break
         case "forceUpdateBtn":
             forceMemberUpdate(settings.forceUpdateMember)
@@ -1241,10 +1322,10 @@ Map getHttpHeaders() {
  * Section header bar. Hubitat puts the header in a full-width cell with an 8px side margin, while
  * half-width inputs (width: 6) get none, so they start 8px further left than the header.
  * The negative margin pulls the header out to the card's edge, and the style rule gives half-width
- * cells the same 8px margin, so every input sits indented under its header.
+ * and third-width cells the same 8px margin, so every input sits indented under its header.
  */
 static String header(text) {
-    return "<style>.form .mdl-grid > .mdl-cell--6-col{margin-left:8px !important}</style>" +
+    return "<style>.form .mdl-grid > .mdl-cell--6-col,.form .mdl-grid > .mdl-cell--4-col{margin-left:8px !important}</style>" +
         "<div style='margin:0 -16px;color:#ffffff;font-weight: bold;background-color:#8652ff;padding-top: 10px;padding-bottom: 10px;border: 1px solid #000000;box-shadow: 2px 3px #8B8F8F;border-radius: 10px'><image style='padding: 0px 10px 0px 10px;' src=https://raw.githubusercontent.com/jpage4500/hubitat-drivers/master/life360/images/logo-white.png width='50'> ${text}</div>"
 }
 
@@ -1340,7 +1421,8 @@ def initialize(evt) {
 
 private void removeObsoleteStateKeys() {
     ["placesJson", "cachedHome", "scheduledBaseSecs", "pollIntervalSecs",
-     "dynamicPollingActive", "memberInTransit", "lastCirclesFetchMs", "lastCirclesPollMs", "memberCount", "placeLeavePending"].each { state.remove(it) }
+     "dynamicPollingActive", "memberInTransit", "lastCirclesFetchMs", "lastCirclesPollMs", "memberCount", "placeLeavePending",
+     "placeAlertTestStatus", "placeAlertTestStatusPending"].each { state.remove(it) }
     removeStateKeysWithPrefix(["inflight-", "fastChain-"])  // in-flight and per-member fast-chain markers from earlier versions
     List<String> obsoleteAttributes = ["isMoving"]   // device attributes removed in later versions
     getChildDevices()?.each { dev ->
@@ -1788,11 +1870,11 @@ private Map buildPollContext() {
 
 /**
  * Works out which Life360 Places a member is in from a new location fix and sends arrive/leave
- * notifications for the watched members and places. Called after each changed location reaches the device.
+ * notifications for the alerts that match. Called after each changed location reaches the device.
  *
  * - Every place is tracked for every member, not only the watched ones, in state "placesIn-<memberId>"
- *   (placeId -> ms the member entered). Adding a place or member to the watch lists while someone is
- *   already there therefore sends nothing.
+ *   (placeId -> ms the member entered). Adding or changing an alert while someone is already there
+ *   therefore sends nothing.
  * - A member's first fix (no stored state yet) is recorded without alerts.
  * - Inside = within the place's radius. Leaving needs the radius plus a buffer (25% of the radius, at
  *   least PLACE_EXIT_BUFFER_M), so GPS jitter at the edge doesn't flip in and out. A fix less accurate
@@ -1836,8 +1918,8 @@ private void checkPlaceAlerts(String memberId, memberObj) {
     state[key] = current
     if (prev == null) return   // first fix for this member: learn where they are without alerting
 
-    if (!(settings.placeAlertMembers ?: []).contains(memberId)) return
-    List watched = settings.placeAlertPlaces ?: []
+    Set watched = placeAlerts().findAll { it.on && it.members.contains(memberId) }.collectMany { it.places } as Set
+    if (!watched) return
     (current.keySet() - prev.keySet()).findAll { watched.contains(it) }.each { placeArrived(memberId, it.toString(), nowMs) }
     (prev.keySet() - current.keySet()).findAll { watched.contains(it) }.each { placeLeft(memberId, it.toString(), nowMs) }
 }
@@ -1853,8 +1935,9 @@ private void placeLeft(String memberId, String placeId, long atMs) {
 /**
  * Holds an arrive or leave alert for its Ignore Short Stops / Ignore Short Trips time. If the opposite alert for
  * this place is still being held, the member only drove past or stepped out, so neither is sent. An alert is
- * held even when its kind is turned off, so that a drive past also skips the leave alert, and a quick
- * return the arrive alert.
+ * held even when no alert asks for its kind, so that a drive past also skips the leave alert, and a quick
+ * return the arrive alert. The hub's mode is kept with it: arriving home often changes the mode, and an alert
+ * limited to Away has to see the mode from before that.
  */
 private void changePlace(String memberId, String placeId, boolean arrived, long atMs, waitSetting) {
     Map pending = placePending(memberId)
@@ -1866,12 +1949,13 @@ private void changePlace(String memberId, String placeId, boolean arrived, long 
         if (logEnable) log.debug("Place Alerts: ${memberDisplayName(memberId)} ${arrived ? 'came back to' : 'only passed through'} ${placeLogName(placeId)}; no alerts")
         return
     }
+    String mode = location.mode?.toString()
     long waitMs = placeWaitMs(memberId, waitSetting)
     if (waitMs <= 0L) {
-        if (placeAlertWanted(memberId, placeId, arrived)) sendPlaceAlert(memberId, placeId, arrived, atMs)
+        sendPlaceAlerts(memberId, placeId, arrived, atMs, mode)
         return
     }
-    pending[placeId] = [arrived: arrived, due: atMs + waitMs, at: atMs]
+    pending[placeId] = [arrived: arrived, due: atMs + waitMs, at: atMs, mode: mode]
     savePlacePending(memberId, pending)
     schedulePlaceFlush()
 }
@@ -1888,10 +1972,40 @@ private long placeWaitMs(String memberId, waitSetting) {
     return waitSecs * 1000L
 }
 
-/** Whether the settings ask for this alert. The one place that decides it, for a new alert and a held one. */
-private boolean placeAlertWanted(String memberId, String placeId, boolean arrived) {
-    return settings.placeAlertsEnabled && (settings.placeAlertMembers ?: []).contains(memberId) &&
-        (settings.placeAlertPlaces ?: []).contains(placeId) && placeAlertWhen() != (arrived ? "leave" : "arrive")
+/**
+ * The alerts that ask for this arrival or departure, in list order. The one place that decides it, for a new
+ * alert and a held one. atMs and mode are from when the member arrived or left.
+ */
+private List matchingPlaceAlerts(String memberId, String placeId, boolean arrived, long atMs, String mode) {
+    if (!settings.placeAlertsEnabled) return []
+    String event = arrived ? "arrive" : "leave"
+    return placeAlerts().findAll { alert ->
+        alert.on && alert.members.contains(memberId) && alert.places.contains(placeId) && alert.events.contains(event) &&
+            placeAlertAllows(alert, atMs, mode)
+    }
+}
+
+/**
+ * Whether an alert's Only During setting covers this moment. Anything left empty doesn't limit: no days is every
+ * day, no From is the start of the day, no To is the end of it. A range past midnight belongs to the day it starts,
+ * so Friday 10 PM to 6 AM covers early Saturday, not early Friday.
+ */
+private boolean placeAlertAllows(Map alert, long atMs, String mode) {
+    if (alert.limit == "mode") return !alert.modes || alert.modes.contains(mode)
+    if (alert.limit != "time") return true
+    TimeZone tz = location.timeZone ?: TimeZone.getDefault()
+    Date at = new Date(atMs)
+    int day = at.format("u", tz).toInteger()   // 1 = Monday, as in PLACE_ALERT_DAYS
+    int minute = at.format("H", tz).toInteger() * 60 + at.format("m", tz).toInteger()
+    int from = alert.from ?: 0
+    int to = alert.to ?: 1440   // unset, or midnight
+    if (from < to) {
+        if (minute < from || minute >= to) return false
+    } else if (from > to) {
+        if (minute >= to && minute < from) return false
+        if (minute < to) day = (day == 1) ? 7 : day - 1
+    }
+    return !alert.days || alert.days.contains(day.toString())
 }
 
 // Held alerts are kept per member: replies for two members can be handled at the same moment, and with one
@@ -1924,7 +2038,7 @@ private void sendHeldPlaceAlerts(long dueBy) {
         savePlacePending(memberId, pending.findAll { k, v -> !due.containsKey(k) })
         due.each { k, v ->
             boolean arrived = (v.arrived == true)
-            if (placeAlertWanted(memberId, k.toString(), arrived)) sendPlaceAlert(memberId, k.toString(), arrived, v.at as long)
+            sendPlaceAlerts(memberId, k.toString(), arrived, v.at as long, (v.mode ?: location.mode)?.toString())
         }
     }
 }
@@ -1940,17 +2054,31 @@ private void schedulePlaceFlush() {
     runIn(secs, "flushPlaceAlerts")
 }
 
-private void sendPlaceAlert(String memberId, String placeId, boolean arrived, long atMs) {
-    String template = arrived ? (settings.placeArriveMsg ?: PLACE_ARRIVE_MSG) : (settings.placeLeaveMsg ?: PLACE_LEAVE_MSG)
-    String msg = fillPlaceMessage(template, memberFirstName(memberId), placeName(placeId), atMs)
-    sendPlaceNotification(msg)
-    log.info("Place Alerts: ${showNamesInLogs() ? msg : "member:${memberId} ${arrived ? 'arrived at' : 'left'} place:${placeId}"}")
+/**
+ * Sends every alert that matches. Each device is notified once: when two alerts share a device, the higher one
+ * in the list decides the message.
+ */
+private void sendPlaceAlerts(String memberId, String placeId, boolean arrived, long atMs, String mode) {
+    List alerts = matchingPlaceAlerts(memberId, placeId, arrived, atMs, mode)
+    if (!alerts) return
+    Set notified = [] as Set
+    List messages = []
+    alerts.each { alert ->
+        List devs = placeAlertDevs(alert).findAll { !notified.contains(it.id.toString()) }
+        if (!devs && messages) return   // a higher alert already notified all of its devices
+        String msg = fillPlaceMessage(placeAlertTemplate(alert, arrived), memberFirstName(memberId), placeName(placeId), atMs)
+        sendPlaceNotification(msg, devs)
+        notified.addAll(devs.collect { it.id.toString() })
+        if (!messages.contains(msg)) messages << msg
+    }
+    if (showNamesInLogs()) messages.each { log.info("Place Alerts: ${it}") }
+    else log.info("Place Alerts: member:${memberId} ${arrived ? 'arrived at' : 'left'} place:${placeId}")
     List entries = (state.placeAlertLog ?: []) as List
-    state.placeAlertLog = ([[ms: atMs, text: msg]] + entries).take(PLACE_ALERT_LOG_SIZE)
+    state.placeAlertLog = (messages.collect { [ms: atMs, text: it] } + entries).take(PLACE_ALERT_LOG_SIZE)
 }
 
-private void sendPlaceNotification(String msg) {
-    settings.placeAlertDevices?.each { dev ->
+private void sendPlaceNotification(String msg, List devs) {
+    devs.each { dev ->
         try {
             dev.deviceNotification(msg)
         } catch (e) {
@@ -1959,19 +2087,224 @@ private void sendPlaceNotification(String msg) {
     }
 }
 
+/** The alert's own notify devices, or the shared ones when it has none. */
+private List placeAlertDevs(Map alert) {
+    return (alert.devices ?: settings.placeAlertDevices ?: []).collect { it }
+}
+
+/** The alert's own message, or the shared one when it has none. */
+private String placeAlertTemplate(Map alert, boolean arrived) {
+    return arrived ? (alert.arriveMsg ?: settings.placeArriveMsg ?: PLACE_ARRIVE_MSG) : (alert.leaveMsg ?: settings.placeLeaveMsg ?: PLACE_LEAVE_MSG)
+}
+
+/** Send Test Alert on placeAlertPage: this alert's message to its devices, whatever its limits say. */
 private void sendTestPlaceAlert() {
-    state.placeAlertTestStatusPending = true   // tell the page to display the result on re-render
-    if (isEmpty(settings.placeAlertDevices)) {
-        state.placeAlertTestStatus = "<span style='color:#a00'>&#10007; Choose a notify device first.</span>"
+    state.placeAlertStatusPending = true   // tell the page to display the result on re-render
+    Integer id = state.placeAlertEdit?.id as Integer
+    if (id == null) return
+    Map alert = placeAlert(id)
+    List devs = placeAlertDevs(alert)
+    if (!devs) {
+        state.placeAlertStatus = "<span style='color:#a00'>&#10007; Choose a notify device first.</span>"
         return
     }
-    String memberId = (settings.placeAlertMembers ?: [])[0]
-    String placeId = (settings.placeAlertPlaces ?: [])[0]
-    String name = memberId ? memberFirstName(memberId) : "Alex"
-    String place = placeId ? placeName(placeId) : "School"
-    String msg = fillPlaceMessage(settings.placeArriveMsg ?: PLACE_ARRIVE_MSG, name, place, now()) + " (test)"
-    sendPlaceNotification(msg)
-    state.placeAlertTestStatus = "<span style='color:#080'>&#10003; Sent: ${htmlText(msg)}</span>"
+    String name = alert.members ? memberFirstName(alert.members[0]) : "Alex"
+    String place = alert.places ? placeName(alert.places[0]) : "School"
+    boolean arrived = alert.events != ["leave"]
+    String msg = fillPlaceMessage(placeAlertTemplate(alert, arrived), name, place, now()) + " (test)"
+    sendPlaceNotification(msg, devs)
+    state.placeAlertStatus = "<span style='color:#080'>&#10003; Sent: ${htmlText(msg)}</span>"
+}
+
+// ---- The list of alerts: ids in display order in state.placeAlertIds, each alert's settings in "pa<id>_<name>" ----
+
+private List placeAlertIds() {
+    if (state.placeAlertIds == null) convertSinglePlaceAlert()
+    return state.placeAlertIds.collect { it as Integer }
+}
+
+/**
+ * 5.3.0 had one set of members, places and Alert When. Makes it the first alert, so it keeps working after an
+ * update without opening the app. The old settings are left alone.
+ */
+private void convertSinglePlaceAlert() {
+    List members = settingList("placeAlertMembers")
+    List places = settingList("placeAlertPlaces")
+    if (!members && !places) {
+        state.placeAlertIds = []
+        return
+    }
+    String when = settings.placeAlertWhen ?: "both"
+    app.updateSetting("pa1_members", [type: "enum", value: members])
+    app.updateSetting("pa1_places", [type: "enum", value: places])
+    app.updateSetting("pa1_events", [type: "enum", value: (when == "both") ? ["arrive", "leave"] : [when]])
+    state.placeAlertIds = [1]
+    log.info("Place Alerts: the earlier setup is now the first alert in the list")
+}
+
+private List placeAlerts() { return placeAlertIds().collect { placeAlert(it) } }
+
+/** One alert's settings with defaults filled in. from and to are minutes after midnight, or null when unset. */
+private Map placeAlert(Integer id) {
+    String prefix = "pa${id}_"
+    return [
+        id       : id,
+        members  : settingList(prefix + "members").findAll { (settings.users ?: []).contains(it) },
+        events   : settingList(prefix + "events"),
+        places   : settingList(prefix + "places"),
+        limit    : settings[prefix + "limit"] ?: "any",
+        days     : settingList(prefix + "days"),
+        from     : minuteOfDay(settings[prefix + "from"]),
+        to       : minuteOfDay(settings[prefix + "to"]),
+        modes    : settingList(prefix + "modes"),
+        devices  : settings[prefix + "devices"],
+        arriveMsg: settings[prefix + "arriveMsg"],
+        leaveMsg : settings[prefix + "leaveMsg"],
+        on       : settings[prefix + "on"] != false
+    ]
+}
+
+private List settingList(String name) {
+    def value = settings[name]
+    if (value == null || value == "") return []
+    return (value instanceof Collection) ? value.collect { it.toString() } : [value.toString()]
+}
+
+/**
+ * Minutes after midnight for a time setting ("2026-12-24T14:30:00.000-0600"). Reads the clock time as it was
+ * typed: the offset is the one in force when it was saved, so converting it would shift by an hour across DST.
+ */
+private static Integer minuteOfDay(value) {
+    if (!value) return null
+    def m = (value.toString() =~ /(\d{1,2}):(\d{2})/)
+    return m.find() ? m.group(1).toInteger() * 60 + m.group(2).toInteger() : null
+}
+
+private static String clockText(int minute) {
+    int hour = minute.intdiv(60) % 24
+    return "${hour % 12 ?: 12}:${(minute % 60).toString().padLeft(2, '0')} ${hour < 12 ? 'AM' : 'PM'}"
+}
+
+/** "a", "a or b", "a, b or c" */
+private static String joinText(List items, String word) {
+    if (items.size() < 2) return items ? items[0].toString() : ""
+    return items[0..-2].join(", ") + " ${word} " + items[-1]
+}
+
+/** Life360 and device names for an href title or description, which take plain text. */
+private static String linkText(String s) { return s.replaceAll("[<>]", "") }
+
+/** The alert as a sentence: "Emma or Noah arrives at School". */
+private String placeAlertTitle(Map alert) {
+    List verbs = [arrive: "arrives at", leave: "leaves"].findAll { k, v -> alert.events.contains(k) }.collect { k, v -> v }
+    List parts = [
+        joinText(alert.members.collect { memberFirstName(it) }, "or"),
+        verbs.join(" or "),
+        joinText(alert.places.collect { placeName(it) }.unique(), "or")
+    ]
+    return parts.collect { it ?: "\u2026" }.join(" ")
+}
+
+/** What's missing from an unfinished alert; otherwise when it applies and who is notified. */
+private String placeAlertDetail(Map alert) {
+    List missing = []
+    if (!alert.members) missing << "members"
+    if (!alert.events) missing << "when to alert"
+    if (!alert.places) missing << "places"
+    if (missing) return "Not finished: choose ${joinText(missing, 'and')}"
+    List parts = [placeAlertLimitText(alert), placeAlertDevs(alert).collect { it.displayName }.join(", ") ?: "No notify device chosen"]
+    if (!alert.on) parts.add(0, "Off")
+    return parts.join(" \u00b7 ")
+}
+
+private String placeAlertLimitText(Map alert) {
+    if (alert.limit == "mode" && alert.modes) return "Only in ${joinText(alert.modes, 'or')} mode"
+    if (alert.limit != "time" || (!alert.days && alert.from == null && alert.to == null)) return "Any time"
+    List days = alert.days.collect { it }.sort()
+    String dayText
+    if (!days || days.size() == 7) dayText = "Every day"
+    else if (days == ["1", "2", "3", "4", "5"]) dayText = "Weekdays"
+    else if (days == ["6", "7"]) dayText = "Weekends"
+    else dayText = days.collect { PLACE_ALERT_DAYS[it]?.take(3) }.join(", ")
+    if (alert.from == null && alert.to == null) return dayText
+    return "${dayText}, ${clockText(alert.from ?: 0)} to ${clockText(alert.to ?: 0)}"
+}
+
+/**
+ * The alert placeAlertPage is showing. The link's params may or may not come back when the page re-renders after a
+ * change, and Copy moves on to the new alert without a new link, so the id is kept in state until
+ * placeAlertsPage opens again.
+ */
+private Integer openedPlaceAlertId(params) {
+    Integer linked = params?.alertId?.toString()?.toInteger()
+    if (linked != null && linked != (state.placeAlertEdit?.linked as Integer)) state.placeAlertEdit = [linked: linked, id: linked]
+    return state.placeAlertEdit?.id as Integer
+}
+
+/** Adds a new alert to the end of the list. @return false when the id is already there */
+private boolean addPlaceAlert(Integer id) {
+    List ids = placeAlertIds()
+    if (ids.contains(id)) return false
+    app.updateSetting("pa${id}_events".toString(), [type: "enum", value: ["arrive"]])
+    state.placeAlertIds = ids + [id]
+    return true
+}
+
+/** Copies the open alert to just below it and opens the copy. */
+private void copyPlaceAlert() {
+    Integer id = state.placeAlertEdit?.id as Integer
+    List ids = placeAlertIds()
+    if (id == null || !ids.contains(id)) return
+    Integer newId = ids.max() + 1
+    PLACE_ALERT_SETTINGS.each { name, type ->
+        def value = settings["pa${id}_${name}".toString()]
+        if (value == null) return
+        if (name == "devices") value = value.collect { it.id.toString() }
+        app.updateSetting("pa${newId}_${name}".toString(), [type: type, value: value])
+    }
+    int at = ids.indexOf(id) + 1
+    state.placeAlertIds = ids.take(at) + [newId] + ids.drop(at)
+    state.placeAlertEdit = [linked: state.placeAlertEdit.linked, id: newId]
+    state.placeAlertStatusPending = true
+    state.placeAlertStatus = "<span style='color:#080'>&#10003; This is the copy. Change what's different above.</span>"
+}
+
+/** Takes the open alert off the list. Its settings stay until placeAlertsPage opens, so Undo can bring it back. */
+private void removePlaceAlert() {
+    Integer id = state.placeAlertEdit?.id as Integer
+    List ids = placeAlertIds()
+    if (id == null || !ids.contains(id)) return
+    state.placeAlertRemoved = [id: id, at: ids.indexOf(id)]
+    state.placeAlertIds = ids - [id]
+}
+
+private void undoRemovePlaceAlert() {
+    Integer id = state.placeAlertRemoved?.id as Integer
+    if (id == null) return
+    List ids = placeAlertIds() - [id]
+    int at = state.placeAlertRemoved.at as Integer
+    state.placeAlertIds = ids.take(at) + [id] + ids.drop(at)
+    state.remove("placeAlertRemoved")
+}
+
+/** On opening the list: drops the settings of a removed alert, and alerts that were added but never filled in. */
+private void tidyPlaceAlerts() {
+    state.remove("placeAlertEdit")
+    Integer removedId = state.placeAlertRemoved?.id as Integer
+    if (removedId != null) {
+        deletePlaceAlertSettings(removedId)
+        state.remove("placeAlertRemoved")
+    }
+    List ids = placeAlertIds()
+    List blank = ids.findAll { !settingList("pa${it}_members".toString()) && !settingList("pa${it}_places".toString()) }
+    if (blank) {
+        blank.each { deletePlaceAlertSettings(it) }
+        state.placeAlertIds = ids - blank
+    }
+}
+
+private void deletePlaceAlertSettings(Integer id) {
+    PLACE_ALERT_SETTINGS.each { name, type -> app.removeSetting("pa${id}_${name}".toString()) }
 }
 
 private String fillPlaceMessage(String template, String name, String place, long atMs) {
@@ -1979,44 +2312,37 @@ private String fillPlaceMessage(String template, String name, String place, long
 }
 
 /**
- * Place Alerts page status: where each watched member is, then the most recent alerts.
+ * Place Alerts page status: where each tracked member is, then the most recent alerts.
  */
 private String placeStatusHtml() {
     Map names = trackedMemberOptions()
-    List members = (settings.placeAlertMembers ?: []).findAll { names.containsKey(it) }
-    List watched = settings.placeAlertPlaces ?: []
-    if (!members || !watched) return "<small style='color:#666'>Choose places and members above to see where everyone is.</small>"
-
     Map placeNames = (state.places ?: []).collectEntries { [it.id, it.name] }
-    String rows = members.collect { id ->
+    String rows = names.collect { id, name ->
         Map inside = state["placesIn-${id}"] as Map
         String at
         if (inside == null) {
             at = "<span style='color:#666'>Waiting for a location update</span>"
         } else {
-            Map here = inside.findAll { k, v -> watched.contains(k) && placeNames.containsKey(k) }
+            Map here = inside.findAll { k, v -> placeNames.containsKey(k) }
             at = here ? here.collect { k, v -> "${htmlText(placeNames[k])} <span style='color:#666'>since ${formatTime(v as Long, true)}</span>" }.join(", ")
-                      : "<span style='color:#666'>Not at a watched place</span>"
+                      : "<span style='color:#666'>Not at a place</span>"
         }
-        "<tr><td style='padding:4px 24px 4px 0'>${htmlText(names[id])}</td><td style='padding:4px 0'>${at}</td></tr>"
+        "<tr><td style='padding:4px 24px 4px 0'>${htmlText(name)}</td><td style='padding:4px 0'>${at}</td></tr>"
     }.join("")
 
     String recent = (state.placeAlertLog ?: []).collect { e ->
         "<div><span style='color:#666;display:inline-block;min-width:120px'>${formatTime(e.ms as Long, true)}</span>${htmlText(e.text)}</div>"
     }.join("")
-    return "<table style='border-collapse:collapse'>${rows}</table>" +
+    return "<div style='font-weight:bold'>Where Everyone Is</div><table style='border-collapse:collapse'>${rows}</table>" +
         "<div style='margin-top:14px;font-weight:bold'>Recent Alerts</div>" +
         (recent ?: "<small style='color:#666'>None yet</small>")
 }
 
 private String placeAlertsSummary() {
     if (!settings.placeAlertsEnabled) return "Off. Get a notification when someone arrives at or leaves a place"
-    int places = (settings.placeAlertPlaces ?: []).size()
-    int members = (settings.placeAlertMembers ?: []).size()
-    return "On: ${places} ${places == 1 ? 'place' : 'places'}, ${members} ${members == 1 ? 'member' : 'members'}"
+    int count = placeAlertIds().count { settings["pa${it}_on".toString()] != false }
+    return "On: ${count} ${count == 1 ? 'alert' : 'alerts'}"
 }
-
-private String placeAlertWhen() { return settings.placeAlertWhen ?: "both" }
 
 private String placeName(String placeId) {
     return state.places?.find { it.id == placeId }?.name ?: "a place"

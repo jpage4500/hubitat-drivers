@@ -70,8 +70,17 @@ import java.util.concurrent.atomic.AtomicInteger
 @Field static final Integer IMAGE_SEND_CHECKS = 5      // checks before giving up on an image whose LOAD never went out
 @Field static final Map ttsLoadReq = new ConcurrentHashMap() // device.id -> requestId of the current announcement's LOAD (0 = announcement started, LOAD not sent yet); lets handleMediaError ignore errors for any other LOAD
 @Field static final Map ttsSlot = new ConcurrentHashMap() // device.id -> which of the two File Manager TTS files (0/1) was written last (see localTtsUrl)
+@Field static final Map connAttempt = new ConcurrentHashMap() // device.id -> AtomicInteger, bumped by every connect() and re-point; a connect() that comes back to a newer number was superseded (see connect)
+@Field static final Map connNow = new ConcurrentHashMap() // device.id -> last value setConn stored; a superseded connect() puts it back so its own stale state.conn isn't what gets saved
 @Field static final Integer MAX_MISSED_STATUS = 3   // unanswered receiver polls before we treat the socket as a zombie
 @Field static final Long RECV_RECONNECT_MS = 120000L // re-assert the receiver-0 virtual connection this often
+// A command sent while the device can't be reached (a Cast group mid-move to another speaker, a speaker briefly off
+// Wi-Fi) is held this long and runs once the device answers, instead of being dropped (see heldActions)
+@Field static final Long HOLD_MS = 60000L
+@Field static final List HOLD_TYPES = ["announce", "media", "setVolume", "setMute", "launch"]
+// markOffline's reconnect attempts: quick at first (most outages are a Wi-Fi blip or a group move), then every 5 min
+@Field static final List OFFLINE_RETRY_S = [30, 60, 120, 300]
+@Field static final Integer HELD_RETRY_S = 10       // ...but this often while a command is held, or it would mostly expire first
 
 metadata {
     definition(
@@ -201,13 +210,22 @@ def uninstalled() {
     imageSess.remove(key)
     ttsLoadReq.remove(key)
     ttsSlot.remove(key)
+    connAttempt.remove(key)
+    connNow.remove(key)
     pending.remove("${device.id}:getStatus")
 }
 
 def initialize() {
+    nextConnAttempt()                                 // a connect() still blocked on the old address no longer counts
     setConn("IDLE", "initialize")
     state.retryCount = 0
-    state.pendingActions = []
+    state.offlineRetry = 0
+    state.probing = false
+    // Done can re-point an offline device through here: keep the commands markOffline held so they run once it
+    // answers (nothing older than HOLD_MS is replayed)
+    List held = heldActions()
+    state.pendingActions = held
+    if (held) logInfo "initialize: ${held.size()} held command(s) will run when ${getIp()}:${getPort()} answers"
     imageQueueDropped()                               // a showImage still queued is gone with the queue
     Map img = imageSess[device.id as String]
     if (img?.shown) {
@@ -224,7 +242,19 @@ def initialize() {
     sendEventIfChanged("status", "stopped")
     String dt = getDataValue("deviceType")            // set by the app from mDNS; publish so rules/dashboards see it
     if (dt) sendEventIfChanged("deviceType", dt)
-    if (isKeepAlive() && !isEmpty(getIp())) runIn(2, "connect")
+    if ((isKeepAlive() || held) && !isEmpty(getIp())) runIn(2, "connect")
+}
+
+// The app is looking for this offline device at another address (relocateOffline; the parent has just set ip/port).
+// Unlike initialize() this publishes nothing: the device stays "offline" until an address really answers, so a search
+// doesn't fire "went offline" rules once per address. Connects in both modes, so a wrong address is known in seconds.
+def tryAddress() {
+    nextConnAttempt()
+    setConn("IDLE", "trying ${getIp()}:${getPort()}")
+    state.retryCount = 0
+    state.probing = true
+    state.ttsActive = false                           // left over from the session at the old address
+    runIn(1, "connect")
 }
 
 def refresh() {
@@ -336,7 +366,7 @@ def showImage(url, seconds = null, volume = null) {
     if (secs > 0 || restoreVol != null) imageSess[key] = [url: u, secs: secs, shown: false, armed: false, restoreVol: restoreVol, imageVol: imageVol, prevUrl: prevUrl]
     else imageSess.remove(key)
     // receiver-stage action: pump() runs it at READY, before ensureApp launches the media receiver (= the beep)
-    if (volChange) setDeviceVolume(vol)
+    if (volChange) setDeviceVolume(vol, true)
     String ctype = inferContentType(u)
     playMedia(u, null, null, null, "none", (ctype.startsWith("image/") ? ctype : "image/jpeg"), true)
     if (imageSess[key]) runIn(IMAGE_SEND_CHECK_SEC, "imageSendCheck", [data: [url: u, check: 1]])
@@ -605,10 +635,11 @@ private void playMedia(String url, String title, String subtitle, volume, String
              volume: volume, mode: mode ?: "none", contentType: contentType, image: image])
 }
 
-private void setDeviceVolume(vol) {
+// image = this is a showImage's own volume: dropped along with the picture if the device is unreachable (heldActions)
+private void setDeviceVolume(vol, boolean image = false) {
     Integer v = Math.max(0, Math.min(100, (vol ?: 0) as Integer))
     logInfo "setVolume: ${v}"
-    enqueue([type: "setVolume", stage: "receiver", level: (v / 100.0d)])
+    enqueue([type: "setVolume", stage: "receiver", level: (v / 100.0d), image: image])
     // reflect optimistically; confirmed by RECEIVER_STATUS
     sendEventIfChanged("volume", v)
 }
@@ -623,6 +654,7 @@ private void setMute(boolean muted) {
 // action queue + connection pump
 // ============================================================================
 private void enqueue(Map action) {
+    if (action.at == null) action.at = now()           // heldActions() keeps only recent commands
     state.pendingActions = (state.pendingActions ?: []) + [action]
     pump()
 }
@@ -925,6 +957,7 @@ def connect() {
     rxBuf[key] = ""
     pending.remove("${device.id}:getStatus")   // fresh socket -> clear stale watchdog bookkeeping
     missedStatus[key] = 0
+    int attempt = nextConnAttempt()
     setConn("CONNECTING", "connect")
     state.transportId = null; state.sessionId = null; state.mediaSessionId = null
     // deliberately NOT publishing a transient "connecting" here: every poll/reconnect would flip the attribute
@@ -940,9 +973,17 @@ def connect() {
         setConn("TP_CONNECTING", "socket up, awaiting receiver status")
     } catch (e) {
         String msg = (e.message ?: "").toString()
+        // a connect to a dead host can block for ~130s; if the device was re-pointed or reconnected meanwhile, this
+        // failure is about the old attempt and must not take the newer connection down
+        if (attempt != currentConnAttempt()) {
+            logDebug "connect: ignoring the failure of a superseded attempt - ${msg}"
+            state.conn = connNow[key] ?: "IDLE"
+            return
+        }
         setConn("IDLE", "connect failed")
-        // an unreachable / powered-off device is expected, not an error -> mark offline, don't tight-loop
-        if (msg.toLowerCase() =~ /route|unreachable|timed out|timeout|refused/) {
+        // an unreachable / powered-off device is expected, not an error -> mark offline, don't tight-loop. A device
+        // that is already offline stays offline whatever the error, so the app's search moves on to the next address
+        if (msg.toLowerCase() =~ /route|unreachable|timed out|timeout|refused/ || device.currentValue("connectionStatus") == "offline") {
             markOffline(msg)
         } else {
             logWarn "connect: failed to ${getIp()}:${getPort()} - ${msg}"
@@ -950,6 +991,14 @@ def connect() {
         }
     }
 }
+
+// numbers the connection attempts of this device, so connect() can tell whether it was superseded while it blocked
+private int nextConnAttempt() {
+    String key = device.id as String
+    connAttempt.putIfAbsent(key, new AtomicInteger(0))
+    return ((AtomicInteger) connAttempt[key]).incrementAndGet()
+}
+private int currentConnAttempt() { return ((AtomicInteger) connAttempt[device.id as String])?.get() ?: 0 }
 
 private void closeSocket() {
     unschedule("heartbeatTick")
@@ -1018,14 +1067,45 @@ private void markOffline(String why) {
     logDebug("offline: ${getIp()} (${why})")
     setConn("IDLE", "offline: ${why}")
     state.transportId = null; state.sessionId = null; state.mediaSessionId = null
-    state.pendingActions = []                // drop queued work; the next scheduled poll retries
+    List held = heldActions()
+    state.pendingActions = held              // recent commands wait for the device (heldActions); the rest are dropped
+    if (held) logInfo "offline at ${getIp()}:${getPort()}; holding ${held.size()} command(s) for up to ${(HOLD_MS / 1000) as Integer} s"
     imageQueueDropped()
     unschedule("heartbeatTick")
     sendEventIfChanged("connectionStatus", "offline")
     sendEventIfChanged("playbackStatus", "OFFLINE")
     sendEventIfChanged("status", "stopped")
     parent?.childStatusChanged()
-    runIn(300, "connect")                    // retry slowly (both modes) so recovery is noticed; never a tight loop
+    // retry quickly at first, then every 5 min (both modes) so recovery is noticed; never a tight loop. While a command
+    // is held (HOLD_MS at most) retry every HELD_RETRY_S. Neither those nor the app's probes use up the quick retries.
+    int n = (state.offlineRetry ?: 0) as int
+    if (!held && !state.probing) state.offlineRetry = n + 1
+    state.probing = false
+    runIn(held ? HELD_RETRY_S : (OFFLINE_RETRY_S[Math.min(n, OFFLINE_RETRY_S.size() - 1)] as Integer), "connect")
+    // tell the app: it looks for the device at another address right away, or moves on if this was one of its tries
+    try { parent?.childWentOffline(device.deviceNetworkId) } catch (e) { logDebug "childWentOffline: ${e.message}" }
+}
+
+// on reconnect: a command held through an outage that outlasted HOLD_MS is dropped instead of played late
+private void dropStaleHeld() {
+    List acts = (state.pendingActions ?: []) as List
+    Long cutoff = now() - HOLD_MS
+    List keep = acts.findAll { a -> !(a.type in HOLD_TYPES) || a.image || ((a.at ?: now()) as Long) >= cutoff }
+    if (keep.size() != acts.size()) {
+        logInfo "dropped ${acts.size() - keep.size()} command(s) held for more than ${(HOLD_MS / 1000) as Integer} s"
+        state.pendingActions = keep
+    }
+}
+
+// The queued actions worth keeping while the device is unreachable: commands a caller sent (announce, media, volume,
+// mute, launch) that are younger than HOLD_MS - a doorbell chime a minute late is still useful, ten minutes late
+// isn't. Pictures are left out, with the volume showImage set for them (it has its own timers and volume restore, and a
+// picture that turns up long after the event is confusing), and so is internal work such as status polls.
+private List heldActions() {
+    Long cutoff = now() - HOLD_MS
+    return ((state.pendingActions ?: []) as List).findAll { a ->
+        (a.type in HOLD_TYPES) && !a.image && ((a.at ?: 0L) as Long) >= cutoff
+    }
 }
 
 // ============================================================================
@@ -1251,7 +1331,12 @@ private void handleReceiverStatus(Map p) {
     if (state.conn == "TP_CONNECTING") {
         setConn("READY", "receiver status received")
         state.retryCount = 0
+        state.offlineRetry = 0
+        state.probing = false
         sendEventIfChanged("connectionStatus", "online")
+        // left by markOffline: with an idle/ambient app on the device no MEDIA_STATUS follows to replace it
+        if (device.currentValue("playbackStatus") == "OFFLINE") sendEventIfChanged("playbackStatus", "IDLE")
+        dropStaleHeld()
         pump()
         maybeIdleDisconnect()
     } else if (state.conn == "APP_LAUNCHING") {
@@ -1508,6 +1593,7 @@ private boolean isConnectedState() { return state.conn in ["TP_CONNECTING", "REA
 // falsely-"connected" state (e.g. stuck APP_CONNECTED while announcements silently fail) is visible in the
 // logs. The optional reason gives context for the move.
 private void setConn(String newState, String why = null) {
+    connNow[device.id as String] = newState
     String old = state.conn ?: "IDLE"
     state.conn = newState
     if (old != newState) logDebug("conn: ${old} -> ${newState}${why ? " (${why})" : ""}")

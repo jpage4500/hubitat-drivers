@@ -32,10 +32,16 @@ Configured on the app's pages (main, Setup, Advanced Settings); Hubitat stores s
 | `logUnits`          | enum                    | Units for speed/distance in logs and device attributes: `"life360"` (follow account pref), `"hubitat"` (hub °F/°C), `"imperial"`, `"metric"`. Applies to every device whose own `unitOverride` is `"life360"`; a device set to anything else keeps its own choice (the app's help text overstates this) |
 | `forceUpdateMember` | enum (transient)        | Member targeted by the Force Update button. Fire-once — cleared (`app.removeSetting`) immediately after the request is sent, so the dropdown resets to blank                                                                                                    |
 | `placeAlertsEnabled` | bool                  | Place Alerts on/off (default off). Turning it off and pressing Done clears `placesIn-*` and `placePending-*` |
-| `placeAlertPlaces`  | enum (multi)            | Place IDs to alert on (from `state.places`, Home included)                                                                                            |
-| `placeAlertMembers` | enum (multi)            | Member IDs to alert on (from the members tracked in `users`)                                                                                         |
-| `placeAlertWhen`    | enum                    | `both` (default), `arrive` or `leave`                                                                                                                 |
-| `placeAlertDevices` | capability.notification | Devices that get Place Alerts (separate from `notifyDevices`)                                                                                         |
+| `pa<id>_members`, `pa<id>_places` | enum (multi) | One alert's member IDs (from `users`) and place IDs (from `state.places`, Home included). `<id>` is in `state.placeAlertIds` |
+| `pa<id>_events` | enum (multi) | `arrive`, `leave`. A new alert starts with `arrive` |
+| `pa<id>_limit` | enum | Only During: `any` (default), `time` or `mode` |
+| `pa<id>_days`, `pa<id>_from`, `pa<id>_to` | enum (multi), time, time | For `time`: days `1` (Monday) to `7`; empty means every day, start of day, end of day |
+| `pa<id>_modes` | mode (multi) | For `mode`: hub mode names; empty means any mode |
+| `pa<id>_devices` | capability.notification | The alert's own devices; empty uses `placeAlertDevices` |
+| `pa<id>_arriveMsg`, `pa<id>_leaveMsg` | text | The alert's own messages; empty uses `placeArriveMsg` / `placeLeaveMsg` |
+| `pa<id>_on` | bool | Alert on/off (default on) |
+| `placeAlertMembers`, `placeAlertPlaces`, `placeAlertWhen` | enum | 5.3.0's single setup. Only read once, to make alert 1 |
+| `placeAlertDevices` | capability.notification | Devices for alerts without their own (separate from `notifyDevices`) |
 | `placeArriveMsg` / `placeLeaveMsg` | text     | Message templates; `%name%` (first name), `%place%`, `%time%`. Defaults `%name% arrived at %place%` / `%name% left %place%`                          |
 | `placeAlertShortStop` | enum                  | Ignore Short Stops, minutes (`0` off, default `2`): an arrive waits this long and leaving within it cancels both alerts. Lasts at least one poll interval + 30 s |
 | `placeAlertShortTrip` | enum                  | Ignore Short Trips, minutes (`0` off, default `2`): a leave waits this long and a return within it cancels both alerts. Lasts at least one poll interval + 30 s                               |
@@ -98,9 +104,12 @@ Persisted via `state.<name>`. Reset on Hubitat reboot only if explicitly cleared
 
 | Variable                 | Type | Set by | Notes |
 | ------------------------ | ---- | ------ | ----- |
-| `placesIn-<memberId>`    | Map  | `checkPlaceAlerts()` on each changed location | placeId -> ms the member entered, for every place (not only watched ones), so adding a place or member to the watch lists sends nothing. Absent until the member's first fix with Place Alerts on, which is recorded without alerts. Removed by `cleanupMemberState` and by `clearPlaceAlertState()` (Done with Place Alerts off) |
-| `placePending-<memberId>` | Map | `changePlace()` | placeId -> `[arrived, due, at]`, alerts waiting out Ignore Short Stops or Ignore Short Trips. The opposite move drops an entry (no alerts); `flushPlaceAlerts` sends due ones. Removed with `placesIn-` |
-| `placeAlertLog`          | List | `sendPlaceAlert()` | Last 5 alerts `[ms, text]` for the Status section |
+| `placesIn-<memberId>`    | Map  | `checkPlaceAlerts()` on each changed location | placeId -> ms the member entered, for every place (not only ones in an alert), so adding or changing an alert sends nothing. Absent until the member's first fix with Place Alerts on, which is recorded without alerts. Removed by `cleanupMemberState` and by `clearPlaceAlertState()` (Done with Place Alerts off) |
+| `placePending-<memberId>` | Map | `changePlace()` | placeId -> `[arrived, due, at, mode]` (`mode`: the hub's mode when the member arrived or left), alerts waiting out Ignore Short Stops or Ignore Short Trips. The opposite move drops an entry (no alerts); `flushPlaceAlerts` sends due ones. Removed with `placesIn-` |
+| `placeAlertLog`          | List | `sendPlaceAlerts()` | Last 5 alerts `[ms, text]` for the Status section |
+| `placeAlertIds` | List | `addPlaceAlert()`, `copyPlaceAlert()`, `removePlaceAlert()`, `tidyPlaceAlerts()` | Alert ids in display order. Absent until 5.3.0's single setup has been converted (`convertSinglePlaceAlert()`) |
+| `placeAlertEdit` | Map | `openedPlaceAlertId()`, `copyPlaceAlert()` | `[linked, id]`: the id the page was opened with and the alert it shows now (the copy, after Copy This Alert). Cleared when the list page opens |
+| `placeAlertRemoved` | Map | `removePlaceAlert()` | `[id, at]` for Undo. Cleared, along with that alert's settings, when the list page opens |
 
 ### UI one-shot status (button results)
 
@@ -110,8 +119,8 @@ Each `*Status` holds an HTML result string; the paired `*StatusPending` flag sur
 | ------------------------------------------------ | ---------------- | ------------------------------------------------------------------------- | ----------------------------------------------------- |
 | `tokenStatus` / `tokenStatusPending`             | String / Boolean | `checkToken()` (Check Token button)                                       | Token-validity result shown under STEP 1              |
 | `forceUpdateStatus` / `forceUpdateStatusPending` | String / Boolean | `forceMemberUpdate()` / `handleForceUpdateResponse` (Force Update button) | Force-update result shown under Advanced Settings → Troubleshooting |
-| `placeAlertTestStatus` / `placeAlertTestStatusPending` | String / Boolean | `sendTestPlaceAlert()` (Send Test Alert button) | Test result shown in Place Alerts > Status |
-| `placesRefreshStatus` / `placesRefreshStatusPending` | String / Boolean | `refreshPlacesFromV6()` (Refresh Places button on Place Alerts) | Refresh result shown under Place Alerts > What to Watch |
+| `placeAlertStatus` / `placeAlertStatusPending` | String / Boolean | `sendTestPlaceAlert()`, `copyPlaceAlert()` | Send Test Alert or Copy This Alert result, shown under the buttons on an alert's page |
+| `placesRefreshStatus` / `placesRefreshStatusPending` | String / Boolean | `refreshPlacesFromV6()` (Refresh Places button) | Refresh result shown under Refresh Places on an alert's page |
 
 ### Error / health
 
