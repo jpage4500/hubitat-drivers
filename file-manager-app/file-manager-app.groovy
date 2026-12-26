@@ -229,14 +229,18 @@ static String markerName(String folder) {
     return FOLDER_PREFIX + folder + FOLDER_NAME_SUFFIX
 }
 
-// Marker text, or null if unreadable
+// Marker text, or null if unreadable; retries, as a read right after a write can fail
 String markerText(String folder) {
-    try {
-        byte[] bytes = downloadHubFile(markerName(folder))
-        return bytes == null ? null : new String(bytes, "UTF-8")
-    } catch (Exception e) {
-        return null
+    for (int i = 1; i <= 3; i++) {
+        if (i > 1) pauseExecution(500)
+        try {
+            byte[] bytes = downloadHubFile(markerName(folder))
+            if (bytes != null) return new String(bytes, "UTF-8")
+        } catch (Exception e) {
+            log.warn "Could not read ${markerName(folder)} (${i}/3): ${e.message}"
+        }
     }
+    return null
 }
 
 // Same bytes in both files
@@ -291,14 +295,19 @@ def copyThenDelete(String from, String to, Map<String, Long> sizes) {
     return null
 }
 
-// File reads back at this length
+// File reads back at this length; retries, as a read right after a write can fail
 boolean readsBack(String name, int length) {
-    try {
-        byte[] bytes = downloadHubFile(name)
-        return bytes != null && bytes.length == length
-    } catch (Exception e) {
-        return false
+    for (int i = 1; i <= 3; i++) {
+        if (i > 1) pauseExecution(500)
+        try {
+            byte[] bytes = downloadHubFile(name)
+            if (bytes != null && bytes.length == length) return true
+            log.warn "${name} read back ${bytes?.length} bytes, expected ${length} (${i}/3)"
+        } catch (Exception e) {
+            log.warn "Could not read back ${name} (${i}/3): ${e.message}"
+        }
     }
+    return false
 }
 
 void deleteQuietly(String name) {
@@ -531,9 +540,10 @@ def uploadFileNow() {
     if (target == DASHBOARD_FILENAME) {
         return renderResponse(400, "Cannot replace dashboard file: ${DASHBOARD_FILENAME}")
     }
-    // replace: false refuses an existing file
-    if (params.replace in [false, 'false'] && files.any { it.name == target }) {
-        return renderResponse(409, "${target} already exists")
+    // replace: false refuses an existing file; "exists" lets the caller offer to replace it
+    boolean existed = files.any { it.name == target }
+    if (params.replace in [false, 'false'] && existed) {
+        return renderResponse(409, "${target} already exists", [exists: true])
     }
 
     // Decode base64 content
@@ -550,6 +560,7 @@ def uploadFileNow() {
     if (success) {
         return renderResponse(200, "File uploaded successfully")
     } else {
+        if (!existed) deleteQuietly(target)   // only a bad copy goes
         return renderResponse(500, "Failed to upload file: ${filename}")
     }
 }
@@ -930,8 +941,8 @@ boolean isLocalRequest() {
 
 // return a consistent JSON response:
 // [success: true/false, message: "text"]
-def renderResponse(status, message) {
-    def json = [success: status == 200, message: message]
+def renderResponse(status, message, Map extra = [:]) {
+    def json = [success: status == 200, message: message] + extra
     render status: status, contentType: "application/json", data: JsonOutput.toJson(json)
 }
 

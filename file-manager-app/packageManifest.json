@@ -1,11 +1,11 @@
 {
   "packageName": "File Manager+",
   "author": "Joe Page",
-  "version": "1.0.10",
+  "version": "1.0.11",
   "minimumHEVersion": "2.3.7",
-  "dateReleased": "2026-12-14",
+  "dateReleased": "2026-12-26",
   "communityLink": "https://community.hubitat.com/t/file-manager-beta/156586",
-  "releaseNotes": "- refuse requests through the Hubitat cloud (local network only)\n- the dashboard no longer saves the access token in the browser\n- the download log line no longer includes the access token\n- a bookmark of /local/file-manager-dashboard.html now asks for the token on each visit; bookmark the link on the app page instead",
+  "releaseNotes": "- renaming or moving files and folders no longer loses or overwrites files (thanks @iamtrep)\n- renaming a file inside a folder keeps it in that folder\n- a folder rename that stops part way can be run again to finish it\n- uploading a file whose name has to change (spaces, accents) asks before replacing an existing one\n- a failed upload no longer leaves a broken file on the hub\n- empty files can be uploaded and downloaded\n- errors listing or deleting files are now shown",
   "apps": [
     {
       "id": "764e673c-d27e-44e2-be98-70def8ea9d66",

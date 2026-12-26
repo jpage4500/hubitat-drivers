@@ -86,7 +86,7 @@
 - File Manager+: renaming a file inside a folder now keeps it in that folder
 - File Manager+: rename and move now refuse to replace an existing file
 - File Manager+: a rename or move that can't read the file or check its copy keeps the original and reports an error
-- File Manager+: an upload whose name had to change no longer replaces a file of the same name
+- File Manager+: an upload whose name had to change asks before replacing a file of the same name
 - File Manager+: fixed uploads to folders with spaces in their names from fm.sh
 - File Manager+: a folder rename stopped part way can be run again, or back, to finish it
 - File Manager+: deleting a file or folder now reports a delete that failed
@@ -97,3 +97,6 @@
 - File Manager+: empty files are shown and can be uploaded; each upload is read back
 - File Manager+: a file list the hub can't produce shows an error instead of an empty folder
 - File Manager+: deleting a folder that doesn't exist answers "not found"
+
+12/26
+- File Manager+: a failed upload no longer leaves a broken file on the hub

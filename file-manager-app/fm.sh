@@ -126,7 +126,11 @@ case "$CMD" in
             echo "File not found: $FILE"
             exit 1
         fi
-        B64_CONTENT=$(base64 < "$FILE" | tr -d '\n')
+        # Stop if the file can't be read: empty content would replace the hub's copy
+        if ! B64_CONTENT=$(set -o pipefail; base64 < "$FILE" | tr -d '\n'); then
+            echo "Could not read file: $FILE"
+            exit 1
+        fi
         FILENAME=$(basename "$FILE")
         if [ -z "$FOLDER" ]; then
             curl -s -X POST "$API_URL/upload?access_token=$ACCESS_TOKEN" \

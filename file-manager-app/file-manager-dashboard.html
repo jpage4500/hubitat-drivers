@@ -735,6 +735,21 @@
     </div>
 </div>
 
+<!-- Replace Confirmation Modal -->
+<div id="replaceModal" class="modal">
+    <div class="modal-content">
+        <div class="modal-header">
+            <h3>Replace File?</h3>
+            <span class="close" onclick="closeModal('replaceModal')">&times;</span>
+        </div>
+        <p id="replaceModalMessage"></p>
+        <div style="text-align: right; margin-top: 20px;">
+            <button class="btn" onclick="closeModal('replaceModal')">Skip</button>
+            <button class="btn btn-danger" onclick="answerReplace(true)">Replace</button>
+        </div>
+    </div>
+</div>
+
 <!-- Rename Modal -->
 <div id="renameModal" class="modal">
     <div class="modal-content">
@@ -932,6 +947,26 @@
         });
     }
 
+    // Ask whether to replace an existing file; resolves true or false. One question at a time
+    let replaceResolve = null;
+    let replaceTurn = Promise.resolve();
+
+    function askReplace(message) {
+        replaceTurn = replaceTurn.then(() => new Promise(resolve => {
+            replaceResolve = resolve;
+            document.getElementById('replaceModalMessage').textContent = message;
+            document.getElementById('replaceModal').style.display = 'block';
+        }));
+        return replaceTurn;
+    }
+
+    function answerReplace(replace) {
+        document.getElementById('replaceModal').style.display = 'none';
+        const resolve = replaceResolve;
+        replaceResolve = null;
+        if (resolve) resolve(replace);
+    }
+
     // Handle file uploads
     function handleUploadFiles(files) {
         const fileArray = Array.from(files);
@@ -944,7 +979,7 @@
         alert.textContent = `Uploading ${fileArray.length} files...`;
         document.body.appendChild(alert);
 
-        let done = 0, failed = 0, lastError = '';
+        let done = 0, failed = 0, skipped = 0, lastError = '';
 
         // Helper to update alert
         function updateAlert() {
@@ -956,7 +991,24 @@
             if (alert) alert.remove();
         }
 
-        // Upload a single file, returns a Promise
+        // Send one upload; resolves to the app's answer
+        function sendUpload(body) {
+            return fetch(`${API_BASE}/upload?access_token=${accessToken}`, {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify(body)
+            })
+                .then(response => response.text())
+                .then(text => {
+                    try {
+                        return JSON.parse(text);
+                    } catch (e) {
+                        throw new Error('Invalid JSON response');
+                    }
+                });
+        }
+
+        // Upload a single file, returns a Promise: true if uploaded, false if skipped
         function uploadFile(file) {
             return new Promise((resolve, reject) => {
                 const reader = new FileReader();
@@ -964,24 +1016,21 @@
                     const base64Content = e.target.result.split(',')[1];
                     const filename = toHubChars(file.name, false);
                     const body = {filename: filename, content: base64Content, folder: currentFolder};
-                    // Name will be stored changed (the app turns spaces into '.'): don't overwrite a file that already has it
+                    // Name will be stored changed (the app turns spaces into '.'): ask before replacing a file that already has it
                     if (filename.replace(/ /g, '.') !== file.name) body.replace = false;
-                    fetch(`${API_BASE}/upload?access_token=${accessToken}`, {
-                        method: 'POST',
-                        headers: {'Content-Type': 'application/json'},
-                        body: JSON.stringify(body)
-                    })
-                        .then(response => response.text())
-                        .then(text => {
-                            try {
-                                const data = JSON.parse(text);
-                                if (data.success) {
-                                    resolve();
-                                } else {
-                                    reject(data.message || 'Unknown error');
-                                }
-                            } catch (e) {
-                                reject('Invalid JSON response');
+                    sendUpload(body)
+                        .then(data => {
+                            if (!data.exists) return data;
+                            return askReplace(`${data.message}. Replace it with "${file.name}"?`)
+                                .then(replace => replace ? sendUpload({...body, replace: true}) : null);
+                        })
+                        .then(data => {
+                            if (!data) {
+                                resolve(false);
+                            } else if (data.success) {
+                                resolve(true);
+                            } else {
+                                reject(data.message || 'Unknown error');
                             }
                         })
                         .catch(error => reject(error.message));
@@ -995,17 +1044,22 @@
         function uploadSequentially(index) {
             if (index >= fileArray.length) {
                 setTimeout(removeAlert, 500);
-                if (failed === 0) {
-                    showAlert('All files uploaded successfully!', 'success');
+                const uploaded = fileArray.length - failed - skipped;
+                const skippedText = skipped ? `, ${skipped} skipped` : '';
+                if (failed) {
+                    showAlert(`${uploaded} uploaded${skippedText}, ${failed} failed: ${lastError}`, 'error');
+                } else if (skipped) {
+                    showAlert(`${uploaded} uploaded${skippedText}`, 'success');
                 } else {
-                    showAlert(`${fileArray.length - failed} uploaded, ${failed} failed: ${lastError}`, 'error');
+                    showAlert('All files uploaded successfully!', 'success');
                 }
                 listFiles();
                 return;
             }
             uploadFile(fileArray[index])
-                .then(() => {
+                .then((uploaded) => {
                     done++;
+                    if (!uploaded) skipped++;
                     updateAlert();
                     uploadSequentially(index + 1);
                 })
@@ -1881,6 +1935,7 @@
     // Close modal
     function closeModal(modalId) {
         document.getElementById(modalId).style.display = 'none';
+        if (modalId === 'replaceModal') answerReplace(false);   // the upload is waiting for an answer
     }
 
     // Show alert
@@ -1899,7 +1954,7 @@
     // Close modals when clicking outside
     window.onclick = function (event) {
         if (event.target.classList.contains('modal')) {
-            event.target.style.display = 'none';
+            closeModal(event.target.id);
         }
     }
 
