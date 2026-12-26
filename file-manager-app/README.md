@@ -31,7 +31,7 @@ The endpoints answer on the local network only: requests through the Hubitat clo
 
 ### File Operations
 - `GET /apps/api/APP_ID/files` - List files (with optional folder parameter)
-- `POST /apps/api/APP_ID/upload` - Upload a file
+- `POST /apps/api/APP_ID/upload` - Upload a file (`filename`, base64 `content`, optional `folder`); an existing file is replaced unless `"replace": false` is sent, which answers 409
 - `POST /apps/api/APP_ID/delete` - Delete a file
 - `GET /apps/api/APP_ID/download/{filename}` - Download a file
 

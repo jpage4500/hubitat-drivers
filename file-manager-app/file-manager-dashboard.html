@@ -788,8 +788,15 @@
         }
     }
 
+    // Keep only characters the hub stores (folders also lose '_')
+    function toHubChars(name, isFolder) {
+        const plain = name.normalize('NFD').replace(/[̀-ͯ]/g, '');
+        return plain.replace(isFolder ? /[^A-Za-z0-9 .-]/g : /[^A-Za-z0-9 ._-]/g, '-');
+    }
+
     // Convert display name to storage name (global)
     function toStorageName(name, isFolder) {
+        name = toHubChars(name, isFolder);
         if (isFolder) {
             return name.replace(/ /g, '.');
         } else {
@@ -937,7 +944,7 @@
         alert.textContent = `Uploading ${fileArray.length} files...`;
         document.body.appendChild(alert);
 
-        let done = 0, failed = 0;
+        let done = 0, failed = 0, lastError = '';
 
         // Helper to update alert
         function updateAlert() {
@@ -955,14 +962,14 @@
                 const reader = new FileReader();
                 reader.onload = function (e) {
                     const base64Content = e.target.result.split(',')[1];
+                    const filename = toHubChars(file.name, false);
+                    const body = {filename: filename, content: base64Content, folder: currentFolder};
+                    // Name will be stored changed (the app turns spaces into '.'): don't overwrite a file that already has it
+                    if (filename.replace(/ /g, '.') !== file.name) body.replace = false;
                     fetch(`${API_BASE}/upload?access_token=${accessToken}`, {
                         method: 'POST',
                         headers: {'Content-Type': 'application/json'},
-                        body: JSON.stringify({
-                            filename: file.name,
-                            content: base64Content,
-                            folder: currentFolder
-                        })
+                        body: JSON.stringify(body)
                     })
                         .then(response => response.text())
                         .then(text => {
@@ -991,7 +998,7 @@
                 if (failed === 0) {
                     showAlert('All files uploaded successfully!', 'success');
                 } else {
-                    showAlert(`${fileArray.length - failed} uploaded, ${failed} failed.`, 'error');
+                    showAlert(`${fileArray.length - failed} uploaded, ${failed} failed: ${lastError}`, 'error');
                 }
                 listFiles();
                 return;
@@ -1002,9 +1009,10 @@
                     updateAlert();
                     uploadSequentially(index + 1);
                 })
-                .catch(() => {
+                .catch((error) => {
                     done++;
                     failed++;
+                    lastError = error;
                     updateAlert();
                     uploadSequentially(index + 1);
                 });
@@ -1026,6 +1034,11 @@
                 try {
                     const data = JSON.parse(text);
                     //console.log('Files API response:', data);
+                    if (data.success === false) {
+                        fileList.innerHTML = '';
+                        showAlert('Error loading files: ' + (data.message || 'Unknown error'), 'error');
+                        return;
+                    }
                     currentFiles = data.files || [];
                     displayFiles(currentFiles);
                     updateBreadcrumb();
@@ -1071,7 +1084,7 @@
     // Ensure the table rows have a dataset attribute for filenames
     function displayFiles(files) {
         const fileList = document.getElementById('fileList');
-        let filteredFiles = files.filter(file => file.isFolder || (file.size && file.size > 0));
+        let filteredFiles = files;
         if (fileFilter && fileFilter.trim() !== '') {
             const filterLower = fileFilter.trim().toLowerCase();
             filteredFiles = filteredFiles.filter(file => file.name.toLowerCase().includes(filterLower));
@@ -1237,6 +1250,10 @@
             .then(text => {
                 try {
                     const data = JSON.parse(text);
+                    if (data.success === false) {
+                        showAlert('Error loading folders: ' + (data.message || 'Unknown error'), 'error');
+                        return;
+                    }
                     const folderList = document.getElementById('folderList');
                     folderList.innerHTML = '<li class="folder-item active" data-folder="">📁 Root</li>';
 
@@ -1311,7 +1328,7 @@
             headers: {
                 'Content-Type': 'application/json',
             },
-            body: JSON.stringify({folderName: folderName})
+            body: JSON.stringify({folderName: toHubChars(folderName, true)})
         })
             .then(response => response.text())
             .then(text => {
@@ -1513,6 +1530,8 @@
         const newDisplayName = document.getElementById('renameInput').value.trim();
         if (!validateFileName(newDisplayName)) return;
         const {fullName, storageName, isFolder} = renameTarget;
+        // Unchanged name: nothing to do
+        if (newDisplayName === toDisplayName(storageName, isFolder)) return closeModal('renameModal');
         const newStorageName = toStorageName(newDisplayName, isFolder);
         fetch(`${API_BASE}/rename?access_token=${accessToken}`, {
             method: 'POST',
@@ -1647,6 +1666,11 @@
             .then(text => {
                 try {
                     const data = JSON.parse(text);
+                    if (data.success === false) {
+                        closeModal('moveModal');
+                        showAlert('Error loading folders: ' + (data.message || 'Unknown error'), 'error');
+                        return;
+                    }
                     (data.folders || []).forEach(folder => {
                         const option = document.createElement('option');
                         option.value = folder.name;

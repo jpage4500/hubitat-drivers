@@ -77,3 +77,23 @@
 - Life360+: set up separate Place Alerts, each with its own members, places and events
 - Life360+: limit a Place Alert to certain days, times or hub modes
 - Life360+: a Place Alert can have its own notify devices and messages
+
+12/25
+- File Manager+: fixed renames and moves deleting a file when the new name had accents or symbols
+- File Manager+: uploads with accents or symbols in the name are no longer dropped
+- File Manager+: fixed folders named alike (a and a_b) mixing up or deleting each other's files
+- File Manager+: fixed top-level files whose names start with folder_ not showing
+- File Manager+: renaming a file inside a folder now keeps it in that folder
+- File Manager+: rename and move now refuse to replace an existing file
+- File Manager+: a rename or move that can't read the file or check its copy keeps the original and reports an error
+- File Manager+: an upload whose name had to change no longer replaces a file of the same name
+- File Manager+: fixed uploads to folders with spaces in their names from fm.sh
+- File Manager+: a folder rename stopped part way can be run again, or back, to finish it
+- File Manager+: deleting a file or folder now reports a delete that failed
+- File Manager+: empty files can be downloaded, and a missing file answers "not found"
+- File Manager+: a new or renamed folder no longer takes in top-level files that share its prefix
+- File Manager+: two changes at once can no longer overwrite each other's files
+- File Manager+: folder markers can no longer be renamed, moved or deleted as files
+- File Manager+: empty files are shown and can be uploaded; each upload is read back
+- File Manager+: a file list the hub can't produce shows an error instead of an empty folder
+- File Manager+: deleting a folder that doesn't exist answers "not found"
