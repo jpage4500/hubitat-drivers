@@ -52,6 +52,8 @@ metadata {
         attribute "longitude", "number"
         attribute "accuracy", "number"
         attribute "lastUpdated", "date"
+        // epoch seconds: when Life360 says the location was recorded ('lastUpdated' is when the hub processed it)
+        attribute "locationTime", "number"
         attribute "lastLocationUpdate", "date"
 
         // driving data
@@ -317,6 +319,8 @@ boolean generatePresenceEvent(member, thePlaces, home, Map ctx = null) {
     sendEvent(name: "longitude", value: longitude)
     sendEvent(name: "latitude", value: latitude)
     sendEvent(name: "accuracy", value: accuracy)
+    Long locationTime = toEpochSeconds(location.timestamp)
+    if (locationTime != null) sendEvent(name: "locationTime", value: locationTime)
     long evMs = new Date().getTime() - tEv
 
     // *** Location History (only when lat/lng actually changed) ***
@@ -667,6 +671,17 @@ static String escapeHtml(String s) {
 static double toDouble(Object object) {
     if (object != null) return object.toDouble()
     else return 0
+}
+
+/**
+ * Life360 timestamp (string or number, seconds or milliseconds) as epoch seconds; null when missing or not a time
+ */
+static Long toEpochSeconds(Object object) {
+    String text = object?.toString()
+    if (!text?.isLong()) return null
+    long time = text.toLong()
+    if (time <= 0L) return null
+    return (time >= 100000000000L) ? time.intdiv(1000).toLong() : time   // 12+ digits = milliseconds
 }
 
 /**

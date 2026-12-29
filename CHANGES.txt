@@ -107,3 +107,4 @@
 - Life360+: fixed a Place Alert being lost right after updating from 5.3.0
 - Life360+: fixed Place Alert buttons acting on the wrong alert with two tabs open
 - Google Photos File Manager: new app that saves picked Google Photos to the hub for slideshows
+- Life360+: new locationTime attribute shows when a location was recorded
