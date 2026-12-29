@@ -1,0 +1,26 @@
+{
+  "packageName": "Google Photos File Manager",
+  "author": "Joe Page",
+  "version": "1.0.0",
+  "minimumHEVersion": "2.3.7",
+  "dateReleased": "2026-12-29",
+  "apps": [
+    {
+      "id": "6843f3de-5fe2-436e-944c-5a5a88614e5c",
+      "name": "Google Photos File Manager",
+      "namespace": "jpage4500",
+      "location": "https://raw.githubusercontent.com/jpage4500/hubitat-drivers/master/google-photos-filemanager/google-photos-filemanager-app.groovy",
+      "required": true,
+      "oauth": true
+    }
+  ],
+  "drivers": [
+    {
+      "id": "183453d7-e0ac-489f-a305-438a59fa9cf8",
+      "name": "Google Photos File Manager Device",
+      "namespace": "jpage4500",
+      "location": "https://raw.githubusercontent.com/jpage4500/hubitat-drivers/master/google-photos-filemanager/google-photos-filemanager-device.groovy",
+      "required": true
+    }
+  ]
+}
