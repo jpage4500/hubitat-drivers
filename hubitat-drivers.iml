@@ -8,11 +8,7 @@
       <sourceFolder url="file://$MODULE_DIR$/life360" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/orbit-bhyve" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/accuweather" isTestSource="false" />
-      <sourceFolder url="file://$MODULE_DIR$/dropbox-album" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/file-manager-app" isTestSource="false" />
-      <sourceFolder url="file://$MODULE_DIR$/filemanager-album" isTestSource="false" />
-      <sourceFolder url="file://$MODULE_DIR$/google-drive-album" isTestSource="false" />
-      <sourceFolder url="file://$MODULE_DIR$/google-photos-picker" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/govee" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/hub-info" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/robinhood-portfolio" isTestSource="false" />
