@@ -11,8 +11,9 @@ Similar to Google Photos Cloud, except that the photos are saved to the hub's Fi
 ## Installation
 
 1) Install "Google Photos File Manager" from Hubitat Package Manager (HPM)
-2) Apps -> Add user app -> Google Photos File Manager -> **Done**
-3) Open the app again and follow the Google setup below
+2) Apps -> Add user app -> Google Photos File Manager
+3) Name your first album and click **Create Album & Device**
+4) Follow the Google setup below to add photos
 
 If you install by hand, also enable OAuth: Apps Code -> Google Photos File Manager -> OAuth -> Enable OAuth in App.
 
@@ -57,8 +58,11 @@ File Manager doesn't have folders, so names follow [File Manager+](../file-manag
 
 ```
 folder_Kids_folder.marker
-folder_Kids_PXL-20230806-200257613-1a2b3c4d.jpg
+folder_Kids_2023-08-06-160257-IMG-0001-1a2b3c4d.jpg
 ```
+
+Photos start with the date and time they were taken, so albums and slideshows run from oldest to newest (unless you turn on
+shuffle). File Manager itself shows the date a photo was added.
 
 Each album shows up as a folder in File Manager+, and images you add to or delete from that folder there are added to or
 removed from the album. To turn a folder you already have into an album, create an album with the folder's name.

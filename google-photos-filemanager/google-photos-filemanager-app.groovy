@@ -16,8 +16,8 @@ import java.util.concurrent.ConcurrentHashMap
  * Local network only - Hubitat's cloud relay limits the size of a response.
  *
  * Files:
- *   File Manager has no folders, so names follow File Manager+: folder_<Album>_<photo>.jpg, plus an (almost) empty
- *   folder_<Album>_folder.marker. The files ARE the album - there's no separate photo list to get out of sync, so
+ *   File Manager has no folders, so names follow File Manager+: folder_<Album>_<date taken>-<photo>.jpg, plus an
+ *   (almost) empty folder_<Album>_folder.marker. The date makes sorting by name the same as sorting by date. The files ARE the album - there's no separate photo list to get out of sync, so
  *   images added, moved or deleted with File Manager+ are picked up too.
  *
  *  Changes:
@@ -32,6 +32,7 @@ definition(
     description: 'Google Photos slideshow for Hubitat dashboards, with the photos stored in File Manager',
     importUrl: 'https://raw.githubusercontent.com/jpage4500/hubitat-drivers/master/google-photos-filemanager/google-photos-filemanager-app.groovy',
     category: 'Utility',
+    menu: "Integrations",
     oauth: true,
     // endpoints, imports and slideshow ticks all update state; run one at a time so none overwrites another's changes
     singleThreaded: true,
@@ -75,6 +76,10 @@ mappings {
 // same naming as File Manager+
 @Field static final String FOLDER_PREFIX = 'folder_'
 @Field static final String MARKER_SUFFIX = '_folder.marker'
+// link that looks like a button; !important because the hub's page has its own link color
+@Field static final String BUTTON_STYLE = 'display:inline-block;margin-top:6px;padding:8px 16px;border-radius:6px;background:#244D76;color:#fff !important;text-decoration:none'
+// the album name is part of every photo's file name, which can be about 100 characters without it
+@Field static final int MAX_ALBUM_NAME = 50
 @Field static final List IMAGE_TYPES = ['jpg', 'jpeg', 'png', 'gif', 'webp']
 
 // Google's photo URLs stop working after 60 minutes
@@ -96,13 +101,10 @@ private logDebug(msg) {
 // UI
 // ----------------------------------------------------------------------------
 def mainPage() {
+    // The hub installs an app on the first Done. Until then its links (album page, Google login) don't work, so on the
+    // first visit Create Album presses Done (see showInstallButton) and installed() creates the album.
+    boolean installed = app.getInstallationState() == 'COMPLETE'
     dynamicPage(name: "mainPage", install: true, uninstall: true) {
-        if (app.getInstallationState() != 'COMPLETE') {
-            section {
-                paragraph "Click <b>Done</b> to install the app, then open it again to set it up."
-            }
-            return
-        }
         createEndpointToken()
         section {
             href name: "instructionsHref", url: README_URL, title: "Step-by-step instructions", style: "external"
@@ -125,8 +127,12 @@ def mainPage() {
         section(header("Albums")) {
             if (files == null) {
                 showMessage("Could not read the hub's file list - check logs", true)
-            } else {
+            } else if (installed) {
                 showAlbums(files)
+                input 'createAlbum', 'button', title: 'Create Album & Device', submitOnChange: true
+            } else {
+                showAlbumName()
+                showInstallButton()
             }
         }
         if (files != null) {
@@ -139,7 +145,11 @@ def mainPage() {
             paragraph "Only needed to add photos. Photos already on the hub keep showing without it."
             input 'clientId', 'text', title: 'Client ID', required: false, submitOnChange: true
             input 'clientSecret', 'password', title: 'Client Secret', required: false, submitOnChange: true
-            showAuthorize()
+            if (installed) {
+                showAuthorize()
+            } else {
+                paragraph "<small>You'll connect to Google after creating the album. This can also wait until later.</small>"
+            }
         }
         section(header("Slideshow Settings")) {
             input 'maxSize', 'number', title: 'Max image size (px, longest edge)', description: 'Applies to photos added from now on', defaultValue: 1920, range: '200..8192', submitOnChange: true
@@ -175,7 +185,7 @@ def showAlbums(List files) {
         String progress = state.sessions?.get(dni)?.status == 'importing' ? " &mdash; adding photos&hellip;" : ""
         paragraph "<b>${name}</b> &mdash; ${countOf(photos.size(), 'photo')}, ${formatBytes(totalSize(photos))}${progress}<br>" +
             "<small>stored as <code>${FOLDER_PREFIX}${info.folder}_*</code></small><br>" +
-            "<a href='${url}' target='_blank' style='display:inline-block;margin-top:6px;padding:8px 16px;border-radius:6px;background:#244D76;color:#fff;text-decoration:none'>View / add / remove photos</a>"
+            "<a href='${url}' target='_blank' style='${BUTTON_STYLE}'>View / add / remove photos</a>"
         if (state.confirmDelete == dni) {
             paragraph "<b>Delete '${name}'?</b> Its device is removed either way."
             input "delKeep_${dni}", 'button', title: "Keep the photos", width: 4, submitOnChange: true
@@ -186,12 +196,40 @@ def showAlbums(List files) {
         }
     }
     if (!albums) paragraph "No albums yet. Create one below."
+    showAlbumName()
+}
 
-    List unused = folderNames.findAll { folder -> !albums.any { it.value.folder == folder } }.sort()
-    String hint = unused ? "To show a folder you already have in File Manager, enter its name: ${unused.join(', ')}" : null
-    input 'newAlbumName', 'text', title: 'New album name (e.g. "Kids")', description: hint ?: '', required: false, submitOnChange: true
-    if (hint) paragraph "<small>${escapeHtml(hint)}</small>"
-    input 'createAlbum', 'button', title: 'Create Album & Device', submitOnChange: true
+def showAlbumName() {
+    // not submitted on change before the app is installed: that would redraw the page while Create Album is being clicked
+    input 'newAlbumName', 'text', title: 'New album name (e.g. "Kids")', required: false, submitOnChange: app.getInstallationState() == 'COMPLETE'
+}
+
+// Create Album for the first visit: presses the page's own Done button, but returns to this page instead of the app list.
+// If a hub update changes how that works, it does what Done does.
+def showInstallButton() {
+    String page = "/installedapp/configure/${app.id}/mainPage"
+    paragraph """<a href='#' role='button' onclick='gpfmInstall();return false;' style='${BUTTON_STYLE}'>Create Album &amp; Device</a>
+<script>
+window.gpfmInstall = function() {
+    var name = document.querySelector('[name="settings[newAlbumName]"]');
+    if (name && !name.value.trim()) { name.focus(); return; }
+    if (window.jQuery && !window.gpfmStay) {
+        window.gpfmStay = true;
+        jQuery.ajaxPrefilter(function(options) {
+            if (String(options.url).indexOf('/installedapp/update/json') < 0) return;
+            options.dataFilter = function(text) {
+                try {
+                    var reply = JSON.parse(text);
+                    if (!reply.location) return text;
+                    reply.location = '${page}';
+                    return JSON.stringify(reply);
+                } catch (e) { return text; }
+            };
+        });
+    }
+    document.getElementById('btnDone').click();
+};
+</script>"""
 }
 
 def showStorage(List files) {
@@ -261,6 +299,7 @@ def appButtonHandler(btn) {
 def installed() {
     log.info "Google Photos File Manager installed"
     initialize()
+    if (!isEmpty(settings.newAlbumName)) createAlbum(settings.newAlbumName)
 }
 
 def updated() {
@@ -399,6 +438,10 @@ def createAlbum(String name) {
             return
         }
         boolean exists = folderNames.contains(folder)
+        if (!exists && folder.length() > MAX_ALBUM_NAME) {
+            setNotice("The album name is too long (${folder.length()} characters) - use ${MAX_ALBUM_NAME} or fewer", true)
+            return
+        }
         if (!exists && files.any { it.name.startsWith(FOLDER_PREFIX + folder + '_') && folderOf(it.name, folderNames) == null }) {
             setNotice("File Manager already has files starting with ${FOLDER_PREFIX}${folder}_ - use another name", true)
             return
@@ -660,7 +703,7 @@ def importNext() {
 
 private Map startImport(String dni) {
     List items = pickedItems(state.sessions[dni].id)
-    List photos = items.findAll { it.isPhoto }
+    List photos = items.findAll { it.isPhoto }.sort { it.taken ?: '' }
     String folder = state.albums[dni].folder
     FREE_SPACE.clear()
     log.info("startImport: ${getChildDevice(dni)?.label}: ${countOf(photos.size(), 'photo')}")
@@ -675,8 +718,7 @@ private Map startImport(String dni) {
         videos: items.size() - photos.size(),
         free  : freeSpace(),
         readAt: now(),
-        // names without extension: that's only known once a photo is downloaded
-        stems : photosIn(folder, listHubFiles()).collect { stemOf(it.name) }
+        ids   : photosIn(folder, listHubFiles()).collect { idPartOf(it.name) }
     ]
 }
 
@@ -690,6 +732,7 @@ private List pickedItems(String sessionId) {
         resp.mediaItems?.each {
             items << [
                 id      : it.id as String,
+                taken   : it.createTime as String,
                 isPhoto : it.type == 'PHOTO' || "${it.mediaFile?.mimeType}".startsWith('image/'),
                 baseUrl : it.mediaFile?.baseUrl as String,
                 filename: it.mediaFile?.filename as String
@@ -702,8 +745,8 @@ private List pickedItems(String sessionId) {
 }
 
 private void importPhoto(String dni, Map batch, Map item) {
-    String stem = FOLDER_PREFIX + state.albums[dni].folder + '_' + photoNameFor(item.filename, item.id)
-    if (batch.stems.contains(stem)) {
+    String idPart = idPartFor(item.id)
+    if (batch.ids.contains(idPart)) {
         batch.had = batch.had + 1
         return
     }
@@ -718,11 +761,12 @@ private void importPhoto(String dni, Map batch, Map item) {
             batch.queue = []
             return
         }
-        saveFile("${stem}.${type}".toString(), bytes)
-        batch.stems << stem
+        String name = "${FOLDER_PREFIX}${state.albums[dni].folder}_${photoNameFor(item.filename, item.taken)}-${idPart}.${type}"
+        saveFile(name, bytes)
+        batch.ids << idPart
         batch.added = batch.added + 1
         if (batch.free != null) batch.free = batch.free - bytes.length
-        logDebug("importPhoto: ${stem}.${type}, ${formatBytes(bytes.length)}, ${batch.queue.size()} left")
+        logDebug("importPhoto: ${name}, ${formatBytes(bytes.length)}, ${batch.queue.size()} left")
     } catch (e) {
         log.error("importPhoto: ${item.filename}: ${e}")
         batch.failed = batch.failed + 1
@@ -918,16 +962,33 @@ static String folderNameFor(String name, List folderNames) {
     return dotted.replaceAll(/[^A-Za-z0-9.-]+/, '-').replaceAll(/^[.-]+|[.-]+$/, '')
 }
 
-// Name for a picked photo. The id part keeps photos with the same file name apart, and is the same when a photo is
-// picked again.
-static String photoNameFor(String filename, String id) {
+// Name for a picked photo: date taken + original name, e.g. 2023-08-06-160257-IMG-0001
+private String photoNameFor(String filename, String taken) {
     String base = (filename ?: '').replaceAll(/\.[^.]*$/, '').replaceAll(/[^A-Za-z0-9]+/, '-').replaceAll(/^-+|-+$/, '')
     if (base.length() > 60) base = base.substring(0, 60)
-    return (base ?: 'photo') + '-' + Integer.toHexString(id.hashCode()).padLeft(8, '0')
+    return [dateTaken(taken), base ?: 'photo'].findAll { it }.join('-')
 }
 
-static String stemOf(String name) {
-    return name.substring(0, name.lastIndexOf('.'))
+// Google's date (2023-08-06T20:02:57Z, sometimes with fractions of a second) in the hub's time zone, or null
+private String dateTaken(String taken) {
+    if (taken == null || taken.length() < 19) return null
+    try {
+        Date date = Date.parse("yyyy-MM-dd'T'HH:mm:ss Z", taken.substring(0, 19) + ' +0000')
+        return date.format('yyyy-MM-dd-HHmmss', location.timeZone ?: TimeZone.getTimeZone('UTC'))
+    } catch (e) {
+        log.warn("dateTaken: ${taken}: ${e}")
+        return null
+    }
+}
+
+// The end of a photo's file name comes from its Google id. It keeps photos taken in the same second apart, and shows
+// that a photo is already in the album when it's picked again.
+static String idPartFor(String id) {
+    return Integer.toHexString(id.hashCode()).padLeft(8, '0')
+}
+
+static String idPartOf(String fileName) {
+    return fileName.substring(0, fileName.lastIndexOf('.')).tokenize('-').last()
 }
 
 static String titleOf(String name, String folder) {
