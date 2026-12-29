@@ -106,3 +106,4 @@
 - Life360+: fixed mode-limited Place Alerts being missed when an arrival changes the hub mode
 - Life360+: fixed a Place Alert being lost right after updating from 5.3.0
 - Life360+: fixed Place Alert buttons acting on the wrong alert with two tabs open
+- Life360+: new locationTime attribute shows when a location was recorded

@@ -204,6 +204,7 @@ Set from `generatePresenceEvent`, with plain `sendEvent` (the hub drops unchange
 | `address1prev`       | string        | Previous value of `address1` when it changes                                     |
 | `lastLocationUpdate` | date          | When `address1` last changed (NOT every poll)                                    |
 | `lastUpdated`        | date          | When this driver event batch last ran (every poll that reaches the driver; polls whose etag is unchanged are skipped, so it moves when the member's data changes) |
+| `locationTime`       | number        | Epoch seconds: when Life360 says the location was recorded (`location.timestamp`). A refresh doesn't move it; not sent when Life360 gives no timestamp |
 | `since`              | number        | Epoch seconds — Life360's "at current address since" timestamp                   |
 | `status`             | string        | `"At Home"` or `"<x.x> miles from Home"`                                         |
 | `distance`           | number        | Distance from HOME in user units (mi/km)                                         |

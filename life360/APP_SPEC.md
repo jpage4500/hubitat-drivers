@@ -368,7 +368,8 @@ The one deliberate exception, by the maintainer's decision: 5.2.6 removed `isMov
 - **Attributes** (names, types and value vocabularies in [STATE_REFERENCE.md](STATE_REFERENCE.md)).
   Semantics to preserve, not "fix": booleans are the **strings** `"true"`/`"false"`; `address1` is the
   literal `"Home"` inside the radius and `"No Data"` when missing; `lastLocationUpdate` changes only when
-  `address1` changes, while `lastUpdated` changes with every driver call.
+  `address1` changes, while `lastUpdated` changes with every driver call. `locationTime` is Life360's own
+  time for the location, so it stays put when the driver re-runs on old data (refresh, Early Parked Detection).
 - **Commands:** `refresh`, `arrived`, `departed`, `sendHistory(string)`, `sendTheMap(string)`,
   `historyClearData`. (`arrived`/`departed` force `presence` and are overwritten by the next poll;
   `sendHistory`/`sendTheMap` are called by the external "Life360 Tracker" app.)
