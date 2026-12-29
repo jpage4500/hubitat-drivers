@@ -1,11 +1,11 @@
 {
   "packageName": "Life360+",
   "author": "Joe Page",
-  "version": "5.4.1",
+  "version": "5.4.2",
   "minimumHEVersion": "2.1.9",
   "dateReleased": "2023-05-08",
   "communityLink": "https://community.hubitat.com/t/release-life360/118544",
-  "releaseNotes": "Place Alerts fixes: alerts limited to a hub mode are no longer missed when the arrival changes the mode, and no alert is lost while updating from 5.3.0.",
+  "releaseNotes": "New locationTime attribute: when Life360 says a member's location was recorded.",
   "apps": [
     {
       "id": "5bae441c-e34c-4e7d-a4bc-fff19f53c2df",

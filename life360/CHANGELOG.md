@@ -1,5 +1,9 @@
 # Life360+ Changelog
 
+## 5.4.2
+
+- **New `locationTime` attribute:** when Life360 says the location was recorded, in epoch seconds. `lastUpdated` is still when the hub last processed an update, so a refresh moves `lastUpdated` but not `locationTime`.
+
 ## 5.4.1
 
 - **Fixed Place Alerts limited to a hub mode being missed** when the arrival or departure itself changes the mode.
