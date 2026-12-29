@@ -110,6 +110,17 @@
       ],
       "location": "https://raw.githubusercontent.com/jpage4500/hubitat-drivers/master/android-tv-plus/packageManifest.json",
       "description": "ADB control for Fire TV and Android TV devices"
+    },
+    {
+      "id": "eb8372aa-4d05-4d39-a752-12f926072bd1",
+      "name": "Google Photos File Manager",
+      "category": "Utility",
+      "tags": [
+        "Dashboards",
+        "Multimedia"
+      ],
+      "location": "https://raw.githubusercontent.com/jpage4500/hubitat-drivers/master/google-photos-filemanager/packageManifest.json",
+      "description": "Google Photos slideshow for Hubitat dashboards, with the photos stored in File Manager (local only)"
     }
   ]
 }
