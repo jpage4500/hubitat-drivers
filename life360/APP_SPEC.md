@@ -662,14 +662,16 @@ finished" and never matches.
 - **Pages:** `placeAlertsPage` lists the alerts, each linking to `placeAlertPage` with `alertId` in `params`.
   The Add link carries the next free id, and opening it creates the alert, so a re-render can't create a second.
   `state.placeAlertEdit` keeps the open id, because params may not come back on a re-render and Copy moves to
-  the new alert without a link.
+  the new alert without a link. The page's buttons carry the alert's id in their names
+  (`placeAlertRemoveBtn_3`), so with two tabs open each acts on the alert it shows.
 - **Remove** takes the id off the list; the settings stay until the list page opens, so Undo works. The list
   page also drops alerts that were added but never given a member or place (`tidyPlaceAlerts`).
 - **From 5.3.0:** the single setup (`placeAlertMembers`, `placeAlertPlaces`, `placeAlertWhen`) becomes alert 1
-  the first time the list is read (`convertSinglePlaceAlert`), by a poll or a page.
+  the first time the list is read (`convertSinglePlaceAlert`), by a poll or a page. A setting just written may
+  not be readable until the next run, so `placeAlerts()` uses the old settings until the new ones are.
 - **Matching** is in one place, `matchingPlaceAlerts()`. Limits use the time and hub mode of the actual arrival
-  or departure, so the mode is stored with a held alert: arriving home often changes the mode before the alert
-  is sent. A time range past midnight belongs to the day it starts.
+  or departure, so `onLocationResponse` reads the mode before it updates the device (the presence change can
+  switch it) and it is stored with a held alert. A time range past midnight belongs to the day it starts.
 - **One notification per device:** when several alerts match, the higher one in the list decides a shared
   device's message (`sendPlaceAlerts`).
 

@@ -180,7 +180,7 @@ def mainPage() {
  */
 def placeAlertsPage() {
     consumeButtonResults()
-    if (state.placeAlertIds != null) tidyPlaceAlerts()   // null: the earlier single setup is converted below, and its settings may not be readable until the next render
+    if (state.placeAlertIds != null) tidyPlaceAlerts()   // null: the earlier single setup is still being converted, see convertSinglePlaceAlert()
     List alerts = placeAlerts()
     dynamicPage(name: "placeAlertsPage", title: "Place Alerts") {
         section() {
@@ -239,7 +239,7 @@ def placeAlertPage(params) {
         } else if (removed) {
             section(scrollToTopOnOpen("placeAlertRemoved")) {
                 paragraph "<b>Alert removed</b><br>${htmlText(placeAlertTitle(alert))}"
-                input("placeAlertUndoBtn", "button", title: "Undo")
+                input("placeAlertUndoBtn_${id}", "button", title: "Undo")
             }
         } else {
             String prefix = "pa${id}_"
@@ -281,9 +281,9 @@ def placeAlertPage(params) {
             }
 
             section() {
-                input("placeAlertTestBtn", "button", title: "Send Test Alert", width: 4)
-                input("placeAlertCopyBtn", "button", title: "Copy This Alert", width: 4)
-                input("placeAlertRemoveBtn", "button", title: "Remove Alert", width: 4)
+                input("placeAlertTestBtn_${id}", "button", title: "Send Test Alert", width: 4)
+                input("placeAlertCopyBtn_${id}", "button", title: "Copy This Alert", width: 4)
+                input("placeAlertRemoveBtn_${id}", "button", title: "Remove Alert", width: 4)
                 if (state.placeAlertStatus) paragraph state.placeAlertStatus
             }
         }
@@ -566,6 +566,12 @@ private String getViewUrl() {
  * @param button name
  */
 def appButtonHandler(String button) {
+    // Buttons on a Place Alert's page end in its id ("placeAlertRemoveBtn_3"), so they act on the alert shown there
+    Integer alertId = null
+    if (button.startsWith("placeAlert") && button.contains("_")) {
+        alertId = button.substring(button.lastIndexOf("_") + 1).toInteger()
+        button = button.substring(0, button.lastIndexOf("_"))
+    }
     switch (button) {
         case "fetchCirclesBtn":
             fetchCircles()
@@ -593,16 +599,16 @@ def appButtonHandler(String button) {
             refreshPlacesFromV6()
             break
         case "placeAlertTestBtn":
-            sendTestPlaceAlert()
+            sendTestPlaceAlert(alertId)
             break
         case "placeAlertCopyBtn":
-            copyPlaceAlert()
+            copyPlaceAlert(alertId)
             break
         case "placeAlertRemoveBtn":
-            removePlaceAlert()
+            removePlaceAlert(alertId)
             break
         case "placeAlertUndoBtn":
-            undoRemovePlaceAlert()
+            undoRemovePlaceAlert(alertId)
             break
         case "forceUpdateBtn":
             forceMemberUpdate(settings.forceUpdateMember)
@@ -1083,9 +1089,10 @@ private onLocationResponse(response, Map data) {
         if (logEnable && !unchanged && prevTag && locTs != null && locTs == rtGet(locTsKey)) log.debug("fetchMemberLocation: FALSE POSITIVE: etag changed but location timestamp did not (${locTs}), etag:${eTag?.take(6)} sent:${data.etagSent?.take(6)} stored:${prevTag?.take(6)}, member:${memberName}")
         if (locTs != null) rtSet(locTsKey, locTs)
         if (ctx?.logRawPayload ?: getLogRawPayload()) log.trace("fetchMemberLocation: 200 member:${memberName} ${memberObj}")
+        String hubMode = location.mode?.toString()   // before the device update: its presence change can switch the mode
         notifyChildDevice(memberId, memberObj, ctx)
         try {
-            withTiming("Place alerts") { checkPlaceAlerts(memberId, memberObj) }
+            withTiming("Place alerts") { checkPlaceAlerts(memberId, memberObj, hubMode) }
         } catch (e) {
             log.error("checkPlaceAlerts: member:${memberName}: ${e}")
         }
@@ -1883,7 +1890,7 @@ private Map buildPollContext() {
  * - An arrive waits placeAlertShortStop minutes and a leave placeAlertShortTrip minutes in state
  *   "placePending-<memberId>"; the opposite move in that time cancels both alerts.
  */
-private void checkPlaceAlerts(String memberId, memberObj) {
+private void checkPlaceAlerts(String memberId, memberObj, String mode) {
     if (!settings.placeAlertsEnabled || isEmpty(state.places)) return
     def loc = memberObj?.location
     Double lat = parseDouble(loc?.latitude)
@@ -1920,26 +1927,26 @@ private void checkPlaceAlerts(String memberId, memberObj) {
 
     Set watched = placeAlerts().findAll { it.on && it.members.contains(memberId) }.collectMany { it.places } as Set
     if (!watched) return
-    (current.keySet() - prev.keySet()).findAll { watched.contains(it) }.each { placeArrived(memberId, it.toString(), nowMs) }
-    (prev.keySet() - current.keySet()).findAll { watched.contains(it) }.each { placeLeft(memberId, it.toString(), nowMs) }
+    (current.keySet() - prev.keySet()).findAll { watched.contains(it) }.each { placeArrived(memberId, it.toString(), nowMs, mode) }
+    (prev.keySet() - current.keySet()).findAll { watched.contains(it) }.each { placeLeft(memberId, it.toString(), nowMs, mode) }
 }
 
-private void placeArrived(String memberId, String placeId, long atMs) {
-    changePlace(memberId, placeId, true, atMs, settings.placeAlertShortStop)
+private void placeArrived(String memberId, String placeId, long atMs, String mode) {
+    changePlace(memberId, placeId, true, atMs, mode, settings.placeAlertShortStop)
 }
 
-private void placeLeft(String memberId, String placeId, long atMs) {
-    changePlace(memberId, placeId, false, atMs, settings.placeAlertShortTrip)
+private void placeLeft(String memberId, String placeId, long atMs, String mode) {
+    changePlace(memberId, placeId, false, atMs, mode, settings.placeAlertShortTrip)
 }
 
 /**
  * Holds an arrive or leave alert for its Ignore Short Stops / Ignore Short Trips time. If the opposite alert for
  * this place is still being held, the member only drove past or stepped out, so neither is sent. An alert is
  * held even when no alert asks for its kind, so that a drive past also skips the leave alert, and a quick
- * return the arrive alert. The hub's mode is kept with it: arriving home often changes the mode, and an alert
- * limited to Away has to see the mode from before that.
+ * return the arrive alert. mode is the hub's mode from before the member's device was updated, and is kept with the
+ * alert: arriving home often changes the mode, and an alert limited to Away has to see the earlier one.
  */
-private void changePlace(String memberId, String placeId, boolean arrived, long atMs, waitSetting) {
+private void changePlace(String memberId, String placeId, boolean arrived, long atMs, String mode, waitSetting) {
     Map pending = placePending(memberId)
     Map held = pending[placeId] as Map
     if (held && (held.arrived == true) == arrived) return   // same move seen twice (a lost state write): already held
@@ -1949,7 +1956,6 @@ private void changePlace(String memberId, String placeId, boolean arrived, long 
         if (logEnable) log.debug("Place Alerts: ${memberDisplayName(memberId)} ${arrived ? 'came back to' : 'only passed through'} ${placeLogName(placeId)}; no alerts")
         return
     }
-    String mode = location.mode?.toString()
     long waitMs = placeWaitMs(memberId, waitSetting)
     if (waitMs <= 0L) {
         sendPlaceAlerts(memberId, placeId, arrived, atMs, mode)
@@ -2098,10 +2104,10 @@ private String placeAlertTemplate(Map alert, boolean arrived) {
 }
 
 /** Send Test Alert on placeAlertPage: this alert's message to its devices, whatever its limits say. */
-private void sendTestPlaceAlert() {
+private void sendTestPlaceAlert(Integer id) {
+    if (id == null || !placeAlertIds().contains(id)) return
+    keepPlaceAlertOpen(id)
     state.placeAlertStatusPending = true   // tell the page to display the result on re-render
-    Integer id = state.placeAlertEdit?.id as Integer
-    if (id == null) return
     Map alert = placeAlert(id)
     List devs = placeAlertDevs(alert)
     if (!devs) {
@@ -2120,12 +2126,17 @@ private void sendTestPlaceAlert() {
 
 private List placeAlertIds() {
     if (state.placeAlertIds == null) convertSinglePlaceAlert()
+    if (state.placeAlertIds == null) return [1]   // the converted alert, not readable yet
     return state.placeAlertIds.collect { it as Integer }
 }
 
 /**
  * 5.3.0 had one set of members, places and Alert When. Makes it the first alert, so it keeps working after an
  * update without opening the app. The old settings are left alone.
+ *
+ * A setting just written may not be readable until the next run, so state.placeAlertIds stays null until the new
+ * ones are. Meanwhile placeAlerts() uses the old settings; otherwise the arrival that starts the conversion would
+ * be lost.
  */
 private void convertSinglePlaceAlert() {
     List members = settingList("placeAlertMembers")
@@ -2134,22 +2145,35 @@ private void convertSinglePlaceAlert() {
         state.placeAlertIds = []
         return
     }
-    String when = settings.placeAlertWhen ?: "both"
+    if (settings["pa1_events"] != null) {   // written last, by an earlier call
+        state.placeAlertIds = [1]
+        log.info("Place Alerts: the earlier setup is now the first alert in the list")
+        return
+    }
     app.updateSetting("pa1_members", [type: "enum", value: members])
     app.updateSetting("pa1_places", [type: "enum", value: places])
-    app.updateSetting("pa1_events", [type: "enum", value: (when == "both") ? ["arrive", "leave"] : [when]])
-    state.placeAlertIds = [1]
-    log.info("Place Alerts: the earlier setup is now the first alert in the list")
+    app.updateSetting("pa1_events", [type: "enum", value: singlePlaceAlertEvents()])
 }
 
-private List placeAlerts() { return placeAlertIds().collect { placeAlert(it) } }
+private List singlePlaceAlertEvents() {
+    String when = settings.placeAlertWhen ?: "both"
+    return (when == "both") ? ["arrive", "leave"] : [when]
+}
+
+private List placeAlerts() {
+    List ids = placeAlertIds()
+    if (state.placeAlertIds != null) return ids.collect { placeAlert(it) }
+    return [placeAlert(1) + [members: trackedOnly(settingList("placeAlertMembers")), events: singlePlaceAlertEvents(), places: settingList("placeAlertPlaces")]]
+}
+
+private List trackedOnly(List memberIds) { return memberIds.findAll { (settings.users ?: []).contains(it) } }
 
 /** One alert's settings with defaults filled in. from and to are minutes after midnight, or null when unset. */
 private Map placeAlert(Integer id) {
     String prefix = "pa${id}_"
     return [
         id       : id,
-        members  : settingList(prefix + "members").findAll { (settings.users ?: []).contains(it) },
+        members  : trackedOnly(settingList(prefix + "members")),
         events   : settingList(prefix + "events"),
         places   : settingList(prefix + "places"),
         limit    : settings[prefix + "limit"] ?: "any",
@@ -2241,6 +2265,11 @@ private Integer openedPlaceAlertId(params) {
     return state.placeAlertEdit?.id as Integer
 }
 
+/** A button was pressed on this alert's page. Another tab may have opened a different alert since, so show this one again. */
+private void keepPlaceAlertOpen(Integer id) {
+    if ((state.placeAlertEdit?.id as Integer) != id) state.placeAlertEdit = [linked: id, id: id]
+}
+
 /** Adds a new alert to the end of the list. @return false when the id is already there */
 private boolean addPlaceAlert(Integer id) {
     List ids = placeAlertIds()
@@ -2251,10 +2280,10 @@ private boolean addPlaceAlert(Integer id) {
 }
 
 /** Copies the open alert to just below it and opens the copy. */
-private void copyPlaceAlert() {
-    Integer id = state.placeAlertEdit?.id as Integer
+private void copyPlaceAlert(Integer id) {
     List ids = placeAlertIds()
     if (id == null || !ids.contains(id)) return
+    keepPlaceAlertOpen(id)
     Integer newId = ids.max() + 1
     PLACE_ALERT_SETTINGS.each { name, type ->
         def value = settings["pa${id}_${name}".toString()]
@@ -2270,17 +2299,17 @@ private void copyPlaceAlert() {
 }
 
 /** Takes the open alert off the list. Its settings stay until placeAlertsPage opens, so Undo can bring it back. */
-private void removePlaceAlert() {
-    Integer id = state.placeAlertEdit?.id as Integer
+private void removePlaceAlert(Integer id) {
     List ids = placeAlertIds()
     if (id == null || !ids.contains(id)) return
+    keepPlaceAlertOpen(id)
     state.placeAlertRemoved = [id: id, at: ids.indexOf(id)]
     state.placeAlertIds = ids - [id]
 }
 
-private void undoRemovePlaceAlert() {
-    Integer id = state.placeAlertRemoved?.id as Integer
-    if (id == null) return
+private void undoRemovePlaceAlert(Integer id) {
+    if (id == null || (state.placeAlertRemoved?.id as Integer) != id) return
+    keepPlaceAlertOpen(id)
     List ids = placeAlertIds() - [id]
     int at = state.placeAlertRemoved.at as Integer
     state.placeAlertIds = ids.take(at) + [id] + ids.drop(at)

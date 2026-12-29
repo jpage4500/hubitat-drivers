@@ -105,10 +105,10 @@ Persisted via `state.<name>`. Reset on Hubitat reboot only if explicitly cleared
 | Variable                 | Type | Set by | Notes |
 | ------------------------ | ---- | ------ | ----- |
 | `placesIn-<memberId>`    | Map  | `checkPlaceAlerts()` on each changed location | placeId -> ms the member entered, for every place (not only ones in an alert), so adding or changing an alert sends nothing. Absent until the member's first fix with Place Alerts on, which is recorded without alerts. Removed by `cleanupMemberState` and by `clearPlaceAlertState()` (Done with Place Alerts off) |
-| `placePending-<memberId>` | Map | `changePlace()` | placeId -> `[arrived, due, at, mode]` (`mode`: the hub's mode when the member arrived or left), alerts waiting out Ignore Short Stops or Ignore Short Trips. The opposite move drops an entry (no alerts); `flushPlaceAlerts` sends due ones. Removed with `placesIn-` |
+| `placePending-<memberId>` | Map | `changePlace()` | placeId -> `[arrived, due, at, mode]` (`mode`: the hub's mode when the member arrived or left, read before the device update), alerts waiting out Ignore Short Stops or Ignore Short Trips. The opposite move drops an entry (no alerts); `flushPlaceAlerts` sends due ones. Removed with `placesIn-` |
 | `placeAlertLog`          | List | `sendPlaceAlerts()` | Last 5 alerts `[ms, text]` for the Status section |
-| `placeAlertIds` | List | `addPlaceAlert()`, `copyPlaceAlert()`, `removePlaceAlert()`, `tidyPlaceAlerts()` | Alert ids in display order. Absent until 5.3.0's single setup has been converted (`convertSinglePlaceAlert()`) |
-| `placeAlertEdit` | Map | `openedPlaceAlertId()`, `copyPlaceAlert()` | `[linked, id]`: the id the page was opened with and the alert it shows now (the copy, after Copy This Alert). Cleared when the list page opens |
+| `placeAlertIds` | List | `addPlaceAlert()`, `copyPlaceAlert()`, `removePlaceAlert()`, `tidyPlaceAlerts()` | Alert ids in display order. Absent until 5.3.0's single setup has been converted and its new settings can be read (`convertSinglePlaceAlert()`) |
+| `placeAlertEdit` | Map | `openedPlaceAlertId()`, `keepPlaceAlertOpen()`, `copyPlaceAlert()` | `[linked, id]`: the id the page was opened with and the alert it shows now (the copy, after Copy This Alert). Cleared when the list page opens |
 | `placeAlertRemoved` | Map | `removePlaceAlert()` | `[id, at]` for Undo. Cleared, along with that alert's settings, when the list page opens |
 
 ### UI one-shot status (button results)

@@ -101,3 +101,8 @@
 12/26
 - File Manager+: a failed upload of a new file no longer leaves a broken copy on the hub
 - File Manager+: fixed uploads going to another folder opened before they finished
+
+12/29
+- Life360+: fixed mode-limited Place Alerts being missed when an arrival changes the hub mode
+- Life360+: fixed a Place Alert being lost right after updating from 5.3.0
+- Life360+: fixed Place Alert buttons acting on the wrong alert with two tabs open
