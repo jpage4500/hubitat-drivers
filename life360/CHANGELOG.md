@@ -1,5 +1,11 @@
 # Life360+ Changelog
 
+## 5.4.1
+
+- **Fixed Place Alerts limited to a hub mode being missed** when the arrival or departure itself changes the mode.
+- **Fixed an alert being lost right after updating from 5.3.0**, while the existing setup was becoming the first alert.
+- **Fixed Test, Copy, Remove and Undo acting on the wrong alert** with Place Alerts open in two browser tabs.
+
 ## 5.4.0
 
 - **Place Alerts are now a list:** add as many as you like, each with its own members, places, and arrives or leaves. Your existing setup becomes the first alert.
