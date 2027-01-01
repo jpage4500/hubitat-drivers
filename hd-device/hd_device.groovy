@@ -12,7 +12,7 @@
  *
  * - Use as presence for HD+ device (geofence)
  * - Send notifications (text or TTS) to any HD+ device
- * - Show the phone's battery, charging and Wi-Fi state (HD+: More Settings -> Send Phone Status)
+ * - Show the phone's battery, charging and Wi-Fi state (HD+: edit this device -> Send Phone Status)
  * - TODO: instant cloud mode (remote) device status updates
  *
  *  Changes:
