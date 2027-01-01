@@ -111,3 +111,4 @@
 
 01/01
 - Orbit Bhyve+: fixed automatic watering showing as off in late December
+- HD+ Device: shows the phone's battery, charging and Wi-Fi state
