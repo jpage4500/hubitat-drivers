@@ -12,9 +12,11 @@
  *
  * - Use as presence for HD+ device (geofence)
  * - Send notifications (text or TTS) to any HD+ device
+ * - Show the phone's battery, charging and Wi-Fi state (HD+: edit this device -> Send Phone Status)
  * - TODO: instant cloud mode (remote) device status updates
  *
  *  Changes:
+ *  1.0.12 - 01/01/27 - added setPhoneStatus (battery, charging, power, wifi)
  *  1.0.11 - 11/02/24 - allow adding child devices
  *  1.0.10 - 10/28/24 - added error handling and a status variable
  *  1.0.8 - 10/07/24 - set FCM messages to high priority (faster delivery)
@@ -51,6 +53,7 @@ metadata {
         capability "MusicPlayer"
         capability "PresenceSensor"
         capability "PushableButton"
+        capability "Battery"
 
         command('setClientKey', [[name: 'Set Device FCM key', type: 'STRING', description: 'HD+ will automatically set the device FCM key']])
 
@@ -61,11 +64,19 @@ metadata {
         command "arrived"
         command "departed"
 
+        // -- phone status --
+        command('setPhoneStatus', [[name: 'Set Phone Status', type: 'JSON_OBJECT', description: 'HD+ will automatically call this. JSON format: {"battery":80, "charging":true, "power":2, "wifi":true}']])
+
         // debugging
         command('logTokens')
 
         attribute "presence", "enum", ["present", "not present"]
         attribute "numberOfButtons", "number"
+
+        // phone status (battery comes from the Battery capability). same names as the My Location driver
+        attribute "charging", "enum", ["true", "false"]
+        attribute "power", "number"                         // 0=not charging, 1=AC, 2=USB, 4=wireless, 8=dock (Android only)
+        attribute "wifi", "enum", ["true", "false"]
     }
 
     preferences {
@@ -258,6 +269,44 @@ def arrived() {
 
 def departed() {
     sendEvent(name: "presence", value: "not present")
+}
+
+// -- phone status --
+/**
+ * NOTE: called by HD+ when the phone's battery, charging or Wi-Fi state changes. only the values sent are
+ * updated, and presence is never touched
+ * @param status JSON: {"battery":80, "charging":true, "power":2, "wifi":true}
+ */
+def setPhoneStatus(status) {
+    if (isLogging) log.debug "setPhoneStatus: ${status}"
+    def json = parsePhoneStatus(status)
+    if (json == null) return
+
+    if (json.battery != null) sendEvent(name: "battery", value: json.battery, unit: "%")
+    if (json.charging != null) sendEvent(name: "charging", value: json.charging.toString())
+    if (json.power != null) sendEvent(name: "power", value: json.power)
+    if (json.wifi != null) sendEvent(name: "wifi", value: json.wifi.toString())
+}
+
+/**
+ * the hub hands a JSON parameter over as either a map or a string, and a string sent through the cloud can
+ * still be URL encoded (once or twice)
+ * @return map, or null if it can't be read
+ */
+private parsePhoneStatus(status) {
+    if (status instanceof Map) return status
+    try {
+        String text = status?.toString()?.trim() ?: ""
+        for (int i = 0; i < 2 && text.startsWith("%"); i++) {
+            text = URLDecoder.decode(text, "UTF-8")
+        }
+        def json = new JsonSlurper().parseText(text)
+        if (json instanceof Map) return json
+        log.error "setPhoneStatus: not a JSON object: ${status}"
+    } catch (Exception e) {
+        log.error "setPhoneStatus: ${e.message}, status: ${status}"
+    }
+    return null
 }
 
 // ----------------------------------------------------------------------------
