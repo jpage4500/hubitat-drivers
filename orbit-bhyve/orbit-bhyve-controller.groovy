@@ -323,7 +323,7 @@ def updateTiles(data) {
 
                     // Check for System On/Off Mode for this device
                     if (it.scheduled_modes?.containsKey('auto') && it.scheduled_modes?.containsKey('off')) {
-                        def dateFormat = (it.scheduled_modes?.auto?.annually==true)?"MMdd":"YYYYMMdd"
+                        def dateFormat = (it.scheduled_modes?.auto?.annually==true)?"MMdd":"yyyyMMdd"
                         def todayDate = new Date().format(dateFormat, location.timeZone)
                         def begAutoAtDate = it.scheduled_modes?.auto?.at?Date.parse("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",it.scheduled_modes.auto.at).format(dateFormat):''
                         def begOffAtDate = it.scheduled_modes?.off?.at?Date.parse("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",it.scheduled_modes.off.at).format(dateFormat):''
