@@ -108,3 +108,6 @@
 - Life360+: fixed Place Alert buttons acting on the wrong alert with two tabs open
 - Google Photos File Manager: new app that saves picked Google Photos to the hub for slideshows
 - Life360+: new locationTime attribute shows when a location was recorded
+
+01/01
+- Orbit Bhyve+: fixed automatic watering showing as off in late December

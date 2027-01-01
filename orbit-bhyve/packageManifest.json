@@ -1,11 +1,11 @@
 {
   "packageName": "Orbit Bhyve+",
   "author": "Joe Page",
-  "version": "3.0.3",
+  "version": "3.0.4",
   "minimumHEVersion": "2.1.9",
-  "dateReleased": "2023-05-24",
+  "dateReleased": "2027-01-01",
   "communityLink": "https://community.hubitat.com/t/release-orbit-bhyve/119349",
-  "releaseNotes": "reduce logging",
+  "releaseNotes": "fixed automatic watering showing as off in late December (thanks to costajohnt)",
   "apps": [
     {
       "id": "a2f2b1a3-98db-4eb6-906a-ab213182cf32",
