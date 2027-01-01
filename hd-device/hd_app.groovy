@@ -1,9 +1,3 @@
-// hubitat start
-// hub: 192.168.0.200
-// type: app
-// id: 777
-// hubitat end
-
 /**
  * ------------------------------------------------------------------------------------------------------------------------------
  * ** HD+ Device **
@@ -93,7 +87,8 @@ def showChildren() {
         String name = it.getName()
         String label = it.getLabel()
         logDebug("showChildren: ${name}, ${label}")
-        paragraph("${name} - ${label}")
+        // label is null until the user sets one
+        paragraph(isEmpty(label) ? name : "${name} - ${label}")
     }
     input("addChildBtn", "button", title: "Add Child Device")
 }
