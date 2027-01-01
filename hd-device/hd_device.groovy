@@ -1,9 +1,3 @@
-// hubitat start
-// hub: 192.168.0.200
-// type: device
-// id: 1270
-// hubitat end
-
 /**
  * ------------------------------------------------------------------------------------------------------------------------------
  * ** HD+ Device **
@@ -16,6 +10,7 @@
  * - TODO: instant cloud mode (remote) device status updates
  *
  *  Changes:
+ *  1.0.13 - 01/01/27 - can be used without the companion app (only push notifications need it)
  *  1.0.12 - 01/01/27 - added setPhoneStatus (battery, charging, power, wifi)
  *  1.0.11 - 11/02/24 - allow adding child devices
  *  1.0.10 - 10/28/24 - added error handling and a status variable
@@ -89,7 +84,7 @@ metadata {
     attribute "apiKey", "string"
     // set by Android client (FCM)
     attribute "clientKey", "string"
-    // driver status: not configured, ready, error
+    // push notification status: not configured, ready, error
     attribute "status", "string"
 
     attribute "notificationText", "string"
@@ -148,7 +143,8 @@ def setClientKey(key) {
  */
 def updateStatus() {
     if (!parent) {
-        sendEvent(name: "status", value: "ERROR: parent app not found")
+        // a virtual device added without the companion app - everything but push notifications works
+        sendEvent(name: "status", value: "push notifications not configured")
         return
     }
     def projectId = parent.getProjectId()

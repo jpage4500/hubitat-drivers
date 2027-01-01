@@ -27,7 +27,7 @@
     },
     {
       "id": "5fbc9b5b-d241-49df-bd94-d8729a7909d2",
-      "name": "HD+ Companion App",
+      "name": "HD+ Device",
       "category": "Integrations",
       "tags": [
         "Presence & Location",
@@ -35,7 +35,7 @@
         "Voice Assistants"
       ],
       "location": "https://raw.githubusercontent.com/jpage4500/hubitat-drivers/master/hd-device/packageManifest.json",
-      "description": "Companion Hubitat app/driver for HD+ Android app"
+      "description": "Companion driver for HD+: phone battery, charging, Wi-Fi and presence, plus an optional app for push notifications"
     },
     {
       "id": "369f7089-5cb4-4502-aaaf-e8a68ce1d632",
