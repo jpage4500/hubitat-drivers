@@ -114,3 +114,4 @@
 - HD+ Device: shows the phone's battery, charging and Wi-Fi state
 - HD+ Companion App: fixed new child devices being listed as "HD+ Device - null"
 - HD+ Device: can be installed and used without the companion app
+- HD+ Companion App: Google details are now optional
