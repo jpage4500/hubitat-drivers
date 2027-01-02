@@ -1,11 +1,11 @@
 {
   "packageName": "HD+ Device",
   "author": "Joe Page",
-  "version": "1.0.13",
+  "version": "1.0.14",
   "minimumHEVersion": "2.1.9",
   "dateReleased": "2023-10-10",
   "communityLink": "https://community.hubitat.com/t/release-hd-android-dashboard/41674",
-  "releaseNotes": "show the phone's battery, charging and Wi-Fi state; the companion app is now optional (only push notifications need it)",
+  "releaseNotes": "show the phone's battery, charging and Wi-Fi state; the companion app and its Google details are now optional (only push notifications need them)",
   "drivers": [
     {
       "id": "364194d2-f555-47b0-a041-b7c3d12c4135",

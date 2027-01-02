@@ -9,6 +9,7 @@
  * - TODO: instant cloud mode (remote) device status updates
  *
  *  Changes:
+ *  1.0.14 - 01/01/27 - Google details are optional (only push notifications need them)
  *  1.0.11 - 11/02/24 - allow adding child devices
  *  1.0.10 - 10/28/24 - added error handling and a status variable
  *  1.0.7 - 09/17/24 - added Hubitat app and OAUTH support (old version stopped working)
@@ -59,17 +60,18 @@ def mainPage() {
     dynamicPage(name: "mainPage", install: true, uninstall: true) {
         section {
             href name: "myHref", url: "https://joe-page-software.gitbook.io/hubitat-dashboard/tiles/hd+-companion-app-driver", title: "Step-by-step instructions", style: "external"
+            paragraph("The Hubitat Setup and HD+ Setup fields are optional. They're only needed to send push notifications to HD+")
         }
         section(header("Hubitat Setup")) {
-            input 'clientId', 'text', title: 'Client ID', required: true, defaultValue: '', submitOnChange: true
-            input 'clientSecret', 'text', title: 'Client Secret', required: true, defaultValue: '', submitOnChange: true
+            input 'clientId', 'text', title: 'Client ID', required: false, defaultValue: '', submitOnChange: true
+            input 'clientSecret', 'text', title: 'Client Secret', required: false, defaultValue: '', submitOnChange: true
             showAuthorizeButton()
             showAuthorizedText()
         }
         section(header("HD+ Setup")) {
-            input 'projectId', 'text', title: 'Project ID', required: true, defaultValue: '', submitOnChange: true
-            input 'apiKey', 'text', title: 'API Key', required: true, defaultValue: '', submitOnChange: true
-            input 'appId', 'text', title: 'App ID', required: true, defaultValue: '', submitOnChange: true
+            input 'projectId', 'text', title: 'Project ID', required: false, defaultValue: '', submitOnChange: true
+            input 'apiKey', 'text', title: 'API Key', required: false, defaultValue: '', submitOnChange: true
+            input 'appId', 'text', title: 'App ID', required: false, defaultValue: '', submitOnChange: true
         }
         section(header("Devices")) {
             showChildren()
@@ -94,7 +96,7 @@ def showChildren() {
 }
 
 def showAuthorizeButton() {
-    if (clientId == null || clientSecret == null) return;
+    if (isEmpty(clientId) || isEmpty(clientSecret)) return;
     // create access token if one doesn't exist
     if (state?.accessToken == null) {
         createAccessToken()
@@ -115,8 +117,9 @@ def showAuthorizeButton() {
 def showAuthorizedText() {
     if (state?.googleAccessToken != null) {
         showMessage("Authorized!")
-    } else {
-        showMessage("Not Authorized - fill in required fields -> Save -> Authorize")
+    } else if (!isEmpty(clientId) || !isEmpty(clientSecret)) {
+        // only matters once push notifications are being set up
+        showMessage("Not Authorized - fill in all Hubitat Setup and HD+ Setup fields -> Save -> Authorize")
     }
 }
 
@@ -208,7 +211,7 @@ def rescheduleLogin() {
 }
 
 def login(String authCode) {
-    if (clientId == null || clientSecret == null) {
+    if (isEmpty(clientId) || isEmpty(clientSecret)) {
         log.info('login: clientId/clientSecret not set!')
         return;
     }
@@ -232,7 +235,7 @@ def login(String authCode) {
 }
 
 def refreshLogin() {
-    if (clientId == null || clientSecret == null) {
+    if (isEmpty(clientId) || isEmpty(clientSecret)) {
         log.info('refreshLogin: clientId/clientSecret not set!')
         return;
     }

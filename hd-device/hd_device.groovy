@@ -10,6 +10,7 @@
  * - TODO: instant cloud mode (remote) device status updates
  *
  *  Changes:
+ *  1.0.14 - 01/01/27 - status no longer shows an error when push notifications are not set up
  *  1.0.13 - 01/01/27 - can be used without the companion app (only push notifications need it)
  *  1.0.12 - 01/01/27 - added setPhoneStatus (battery, charging, power, wifi)
  *  1.0.11 - 11/02/24 - allow adding child devices
@@ -150,7 +151,11 @@ def updateStatus() {
     def projectId = parent.getProjectId()
     def oauthToken = parent.getGoogleAccessToken()
 
-    if (isEmpty(projectId)) {
+    if (isEmpty(projectId) && isEmpty(oauthToken)) {
+        // companion app is installed but its (optional) Google details aren't filled in
+        sendEvent(name: "status", value: "push notifications not configured")
+        return
+    } else if (isEmpty(projectId)) {
         sendEvent(name: "status", value: "ERROR: missing projectId")
         return
     } else if (isEmpty(oauthToken)) {
